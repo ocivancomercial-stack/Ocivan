@@ -1,0 +1,4 @@
+template/remotion/node_modules/
+template/logs/
+.DS_Store
+__pycache__/

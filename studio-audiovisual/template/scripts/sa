@@ -1,0 +1,2070 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+sa — CLI do Studio Audiovisual (operado pelo Claude Code).
+
+Subcomandos (rode `sa <comando> -h` para detalhes):
+  verificar   checa dependências, encoders e filtros
+  ingerir     copia materiais de 01_ENTRADA para um projeto (originais somente-leitura)
+  analisar    relatório técnico + folhas de contato para análise criativa
+  proxy       gera proxies leves dos vídeos
+  cenas       detecta cenas (PySceneDetect, com fallback FFmpeg)
+  storyboard  gera storyboard visual a partir do edl.json
+  aprovar     registra aprovação do roteiro/EDL (exige confirmação do usuário)
+  montar      monta o vídeo a partir do edl.json (cortes, fotos, transições, títulos, cor, trilha)
+  titulo      adiciona título/lower-third a um vídeo
+  audio       processa áudio (limpeza, voz, normalização, trilha com ducking)
+  legendar    transcreve (Whisper) e gera/queima legendas
+  remotion    renderiza uma composição Remotion (motion design)
+  render      exporta master 4K e versões para redes sociais
+  validar     controle de qualidade técnico de um arquivo exportado
+  status      resumo dos projetos
+  autoteste   executa o pipeline completo com mídia sintética
+
+Regras invioláveis implementadas aqui:
+  * originais nunca são alterados, movidos ou apagados (cópia + chmod somente-leitura);
+  * nenhum arquivo exportado é sobrescrito (versões _v2, _v3…);
+  * assets de 03_ASSETS só entram na montagem se registrados em 03_ASSETS/LICENCAS.csv;
+  * a montagem final exige aprovação registrada com hash do roteiro e do EDL;
+  * nada é publicado: este programa não faz upload para lugar nenhum.
+"""
+from __future__ import print_function
+
+import argparse
+import csv
+import datetime
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+# ---------------------------------------------------------------- caminhos
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+STUDIO = os.path.realpath(os.environ.get("STUDIO_HOME", os.path.dirname(SCRIPT_DIR)))
+
+
+def P(*parts):
+    return os.path.join(STUDIO, *parts)
+
+
+def _carregar_config():
+    """config.env do estúdio (CHAVE=valor); variáveis já definidas no ambiente têm prioridade."""
+    f = os.path.join(STUDIO, "config.env")
+    if os.path.exists(f):
+        for linha in open(f):
+            linha = linha.strip()
+            if linha and not linha.startswith("#") and "=" in linha:
+                k, v = linha.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"'))
+
+
+_carregar_config()
+
+
+ENTRADA = "01_ENTRADA"
+PROJETOS = "02_PROJETOS"
+ASSETS = "03_ASSETS"
+LEGENDAS = "04_LEGENDAS"
+EXPORTS = "05_EXPORTS"
+EXPORT_DIRS = {"MASTERS": "MASTERS", "4K": "4K", "REELS": "REELS",
+               "TIKTOK": "TIKTOK", "YOUTUBE": "YOUTUBE"}
+PROJ_SUBDIRS = ["originais", "derivados", "proxies", "analise", "cenas", "storyboard",
+                "edicao", "edicao/tmp", "legendas", "render", "qc"]
+
+VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".mts", ".m2ts", ".mxf", ".webm", ".3gp", ".hevc"}
+FOTO_EXT = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".tif", ".tiff", ".webp", ".dng", ".bmp"}
+AUDIO_EXT = {".wav", ".mp3", ".m4a", ".aac", ".aif", ".aiff", ".flac", ".ogg", ".opus"}
+
+IS_MAC = sys.platform == "darwin"
+VERBOSE = os.environ.get("SA_VERBOSE", "0") == "1"
+
+
+# ---------------------------------------------------------------- utilidades
+class SAError(Exception):
+    pass
+
+
+def agora():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def carimbo():
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def info(msg):
+    print("• " + msg, flush=True)
+
+
+def ok(msg):
+    print("✔ " + msg, flush=True)
+
+
+def aviso(msg):
+    print("⚠ " + msg, flush=True)
+
+
+def log_cmd(cmd):
+    try:
+        os.makedirs(P("logs"), exist_ok=True)
+        with open(P("logs", "comandos.log"), "a") as f:
+            f.write("[%s] %s\n" % (agora(), " ".join(_q(c) for c in cmd)))
+    except OSError:
+        pass
+
+
+def _q(s):
+    s = str(s)
+    return s if re.match(r"^[\w@%+=:,./-]+$", s) else "'" + s.replace("'", "'\\''") + "'"
+
+
+def run(cmd, capture=False, check=True, quiet=True, cwd=None, env=None):
+    cmd = [str(c) for c in cmd]
+    log_cmd(cmd)
+    if VERBOSE:
+        print("$ " + " ".join(_q(c) for c in cmd), flush=True)
+    if capture:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, cwd=cwd, env=env)
+    else:
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL if quiet else None,
+                           stderr=subprocess.PIPE, universal_newlines=True, cwd=cwd, env=env)
+    if check and r.returncode != 0:
+        tail = "\n".join((r.stderr or "").strip().splitlines()[-25:])
+        raise SAError("Comando falhou (%d): %s\n%s" % (r.returncode, " ".join(_q(c) for c in cmd[:6]) + " …", tail))
+    return r
+
+
+def _tmp(suffix="", prefix="sa_"):
+    fd, p = tempfile.mkstemp(suffix=suffix, prefix=prefix)
+    os.close(fd)
+    return p
+
+
+def which(*names):
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
+
+
+def sha256(path, limit=None):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def fmt_tc(s):
+    s = max(0.0, float(s))
+    m, sec = divmod(s, 60)
+    h, m = divmod(int(m), 60)
+    return ("%d:%02d:%05.2f" % (h, m, sec)) if h else ("%d:%05.2f" % (m, sec))
+
+
+def tipo_midia(path):
+    e = os.path.splitext(path)[1].lower()
+    if e in VIDEO_EXT:
+        return "video"
+    if e in FOTO_EXT:
+        return "foto"
+    if e in AUDIO_EXT:
+        return "audio"
+    return None
+
+
+def nao_sobrescrever(path):
+    """Devolve um caminho livre: arquivo.ext, arquivo_v2.ext, arquivo_v3.ext…"""
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    base = re.sub(r"_v\d+$", "", base)
+    n = 2
+    while os.path.exists("%s_v%d%s" % (base, n, ext)):
+        n += 1
+    return "%s_v%d%s" % (base, n, ext)
+
+
+def dentro_de(path, pasta):
+    a = os.path.realpath(path)
+    b = os.path.realpath(pasta)
+    return a == b or a.startswith(b + os.sep)
+
+
+def proibido_escrever(path):
+    """Nunca escrever dentro de originais/ ou 01_ENTRADA."""
+    rp = os.path.realpath(path)
+    if dentro_de(rp, P(ENTRADA)) or ("%soriginais%s" % (os.sep, os.sep)) in rp + os.sep and dentro_de(rp, P(PROJETOS)):
+        raise SAError("Bloqueado: não é permitido gravar em pasta de originais/entrada: %s" % path)
+
+
+# ---------------------------------------------------------------- ffmpeg / ffprobe
+_ENC = None
+_FIL = None
+
+
+def ffmpeg_bin():
+    b = which("ffmpeg")
+    if not b:
+        raise SAError("ffmpeg não encontrado. Rode o instalador (install-mac.sh).")
+    return b
+
+
+def encoders():
+    global _ENC
+    if _ENC is None:
+        r = run([ffmpeg_bin(), "-hide_banner", "-encoders"], capture=True, check=False)
+        _ENC = set(re.findall(r"^\s*[VAS][\.\w]{5}\s+(\S+)", r.stdout, re.M))
+    return _ENC
+
+
+def filtros():
+    global _FIL
+    if _FIL is None:
+        r = run([ffmpeg_bin(), "-hide_banner", "-filters"], capture=True, check=False)
+        _FIL = set(re.findall(r"^\s*[\.\w]{2,3}\s+(\w+)\s+\S+->\S+", r.stdout, re.M))
+    return _FIL
+
+
+def usar_hw():
+    v = os.environ.get("SA_HW", "auto").lower()
+    return v not in ("0", "no", "nao", "false", "off")
+
+
+def ffprobe(path):
+    r = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format",
+             "-show_streams", path], capture=True)
+    return json.loads(r.stdout or "{}")
+
+
+def _fps(s):
+    try:
+        n, d = s.split("/")
+        return float(n) / float(d) if float(d) else 0.0
+    except Exception:
+        return 0.0
+
+
+def media_info(path):
+    t = tipo_midia(path)
+    d = {"arquivo": os.path.basename(path), "caminho": path, "tipo": t,
+         "tamanho_mb": round(os.path.getsize(path) / 1048576.0, 2)}
+    try:
+        j = ffprobe(path)
+    except SAError as e:
+        d["erro"] = str(e).splitlines()[0]
+        return d
+    fmt = j.get("format", {})
+    tags = dict((k.lower(), v) for k, v in (fmt.get("tags") or {}).items())
+    v = next((s for s in j.get("streams", []) if s.get("codec_type") == "video"
+              and not (s.get("disposition") or {}).get("attached_pic") ), None)
+    a = next((s for s in j.get("streams", []) if s.get("codec_type") == "audio"), None)
+    d["duracao"] = round(float(fmt.get("duration") or 0), 3) if t != "foto" else 0
+    if v:
+        w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+        rot = 0
+        for sd in v.get("side_data_list", []) or []:
+            if "rotation" in sd:
+                rot = int(round(float(sd["rotation"])))
+        if "rotate" in (v.get("tags") or {}):
+            rot = int(v["tags"]["rotate"])
+        if abs(rot) % 180 == 90:
+            w, h = h, w
+        d.update({"largura": w, "altura": h, "rotacao": rot, "vcodec": v.get("codec_name"),
+                  "pix_fmt": v.get("pix_fmt"), "color_transfer": v.get("color_transfer"),
+                  "color_primaries": v.get("color_primaries"), "color_space": v.get("color_space")})
+        if t == "video":
+            avg, rr = _fps(v.get("avg_frame_rate", "0/1")), _fps(v.get("r_frame_rate", "0/1"))
+            d["fps"] = round(avg or rr, 3)
+            d["vfr"] = bool(avg and rr and abs(avg - rr) > 0.5)
+            d["bitrate_mbps"] = round(float(fmt.get("bit_rate") or 0) / 1e6, 2)
+        d["hdr"] = (v.get("color_transfer") in ("arib-std-b67", "smpte2084"))
+        d["orientacao"] = "vertical" if h > w else ("quadrado" if h == w else "horizontal")
+    d["tem_audio"] = a is not None
+    if a:
+        d.update({"acodec": a.get("codec_name"), "canais": a.get("channels"),
+                  "taxa_hz": int(a.get("sample_rate") or 0)})
+    d["criado_em"] = tags.get("creation_time") or tags.get("com.apple.quicktime.creationdate")
+    d["dispositivo"] = tags.get("com.apple.quicktime.model") or tags.get("model")
+    return d
+
+
+def filtro_cor_entrada(mi):
+    """Normaliza cor para Rec.709 SDR. Faz tone-mapping de HDR (HLG/PQ, ex.: iPhone)."""
+    if mi.get("hdr"):
+        if "zscale" in filtros() and "tonemap" in filtros():
+            return ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+                    "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv")
+        aviso("%s é HDR mas o FFmpeg não tem zscale: cores podem ficar lavadas." % mi.get("arquivo"))
+    return None
+
+
+def loudnorm_medir(path, I=-14.0, TP=-1.0, LRA=11.0, extra_af=None):
+    af = (extra_af + "," if extra_af else "") + "loudnorm=I=%s:TP=%s:LRA=%s:print_format=json" % (I, TP, LRA)
+    r = run([ffmpeg_bin(), "-hide_banner", "-nostats", "-i", path, "-vn", "-af", af, "-f", "null", "-"],
+            capture=True)
+    m = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", r.stderr, re.S)
+    if not m:
+        raise SAError("Não foi possível medir loudness de %s" % path)
+    return json.loads(m[-1])
+
+
+def loudnorm_filtro(meas, I=-14.0, TP=-1.0, LRA=11.0):
+    try:
+        if float(meas["input_i"]) < -70:  # silêncio: nada a normalizar
+            return "anull"
+    except (ValueError, KeyError):
+        return "anull"
+    return ("loudnorm=I=%s:TP=%s:LRA=%s:measured_I=%s:measured_TP=%s:measured_LRA=%s:"
+            "measured_thresh=%s:offset=%s:linear=true:print_format=summary,aresample=48000"
+            % (I, TP, LRA, meas["input_i"], meas["input_tp"], meas["input_lra"],
+               meas["input_thresh"], meas["target_offset"]))
+
+
+def fonte_padrao(negrito=True):
+    cands = []
+    if IS_MAC:
+        cands += ["/System/Library/Fonts/Supplemental/Arial Bold.ttf" if negrito else
+                  "/System/Library/Fonts/Supplemental/Arial.ttf",
+                  "/System/Library/Fonts/Helvetica.ttc", "/Library/Fonts/Arial.ttf"]
+    cands += ["/usr/share/fonts/opentype/inter/Inter-Bold.otf" if negrito else
+              "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if negrito else
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def esc_filtro(s):
+    """Escapa valor para uso dentro de um filtergraph do FFmpeg."""
+    return str(s).replace("\\", "\\\\\\\\").replace(":", "\\\\:").replace("'", "\\\\\\'").replace(",", "\\,").replace("[", "\\[").replace("]", "\\]").replace(";", "\\;")
+
+
+def esc_opt(s):
+    """Escapa um caminho para valor de opção entre aspas simples num filtergraph."""
+    return "'" + str(s).replace("\\", "/").replace("'", "'\\''").replace(":", "\\:") + "'"
+
+
+# ---------------------------------------------------------------- imagemagick
+def im(*args):
+    """Executa ImageMagick 7 (magick) ou 6 (convert/montage)."""
+    args = [str(a) for a in args]
+    if which("magick"):
+        return run(["magick"] + args)
+    tool = args[0] if args and args[0] in ("montage", "identify", "mogrify", "composite") else None
+    if tool:
+        return run([which(tool) or tool] + args[1:])
+    return run([which("convert") or "convert"] + args)
+
+
+def tem_imagemagick():
+    return bool(which("magick") or which("convert"))
+
+
+# ---------------------------------------------------------------- projetos
+def proj_dir(nome, criar=False):
+    if os.path.isdir(nome) and os.path.isdir(os.path.join(nome, "originais")):
+        return os.path.realpath(nome)
+    d = P(PROJETOS, nome)
+    if criar:
+        for s in PROJ_SUBDIRS:
+            os.makedirs(os.path.join(d, s), exist_ok=True)
+    if not os.path.isdir(d):
+        raise SAError("Projeto não encontrado: %s (pasta %s)" % (nome, d))
+    return d
+
+
+def proj_nome(pd):
+    return os.path.basename(os.path.realpath(pd))
+
+
+def listar_midia(pasta, tipos=("video", "foto", "audio")):
+    out = []
+    for raiz, dirs, files in os.walk(pasta):
+        dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+        for f in sorted(files):
+            if f.startswith("."):
+                continue
+            p = os.path.join(raiz, f)
+            if tipo_midia(p) in tipos:
+                out.append(p)
+    return out
+
+
+def derivado_foto(pd, original):
+    """JPEG sRGB com orientação EXIF aplicada (HEIC/DNG/PNG → JPEG). Nunca toca no original."""
+    stem = os.path.splitext(os.path.basename(original))[0]
+    dst = os.path.join(pd, "derivados", stem + ".jpg")
+    if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(original):
+        return dst
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    ext = os.path.splitext(original)[1].lower()
+    feito = False
+    if tem_imagemagick():
+        try:
+            im(original + ("[0]" if ext in (".tif", ".tiff", ".heic", ".heif") else ""),
+               "-auto-orient", "-colorspace", "sRGB", "-strip", "-quality", "95", dst)
+            feito = True
+        except SAError:
+            feito = False
+    if not feito and IS_MAC and which("sips"):
+        run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "95", original, "--out", dst])
+        feito = True
+    if not feito:
+        run([ffmpeg_bin(), "-y", "-v", "error", "-i", original, "-frames:v", "1", "-q:v", "2", dst])
+    return dst
+
+
+def resolver_fonte_edl(pd, ref, previa=False):
+    """Caminho de um clipe do EDL: relativo ao projeto, ao estúdio, ou absoluto."""
+    cands = [ref] if os.path.isabs(ref) else [os.path.join(pd, ref), P(ref), os.path.join(pd, "originais", ref)]
+    for c in cands:
+        if os.path.exists(c):
+            c = os.path.realpath(c)
+            if previa and tipo_midia(c) == "video":
+                px = os.path.join(pd, "proxies", os.path.splitext(os.path.basename(c))[0] + "_proxy.mp4")
+                if os.path.exists(px):
+                    return px, c
+            return c, c
+    raise SAError("Arquivo do EDL não encontrado: %s" % ref)
+
+
+# ---------------------------------------------------------------- licenças
+def licencas():
+    f = P(ASSETS, "LICENCAS.csv")
+    reg = {}
+    if os.path.exists(f):
+        with open(f) as fh:
+            for row in csv.DictReader(fh):
+                arq = (row.get("arquivo") or "").strip()
+                if arq and not arq.startswith("#"):
+                    reg[os.path.normpath(arq)] = row
+    return reg
+
+
+def checar_licenca(path):
+    """Assets dentro de 03_ASSETS precisam estar registrados com licença."""
+    if not dentro_de(path, P(ASSETS)):
+        return None
+    rel = os.path.normpath(os.path.relpath(os.path.realpath(path), P(ASSETS)))
+    reg = licencas()
+    row = reg.get(rel)
+    if not row or not (row.get("licenca") or "").strip():
+        raise SAError("Asset sem licença registrada em 03_ASSETS/LICENCAS.csv: %s\n"
+                      "Registre origem, licença e comprovante antes de usar." % rel)
+    if (row.get("uso_comercial") or "").strip().lower() in ("nao", "não", "no"):
+        aviso("%s: licença não permite uso comercial (%s)." % (rel, row.get("licenca")))
+    return row
+
+
+# ---------------------------------------------------------------- verificar
+def cmd_verificar(a):
+    res = {"plataforma": {}, "ferramentas": {}, "ffmpeg": {}, "whisper": {}, "remotion": {}}
+    pl = res["plataforma"]
+    pl["sistema"] = platform.system()
+    pl["arquitetura"] = platform.machine()
+    if IS_MAC:
+        pl["macos"] = run(["sw_vers", "-productVersion"], capture=True, check=False).stdout.strip()
+        pl["chip"] = run(["sysctl", "-n", "machdep.cpu.brand_string"], capture=True, check=False).stdout.strip()
+        mem = run(["sysctl", "-n", "hw.memsize"], capture=True, check=False).stdout.strip()
+        pl["ram_gb"] = round(int(mem) / 1073741824.0) if mem.isdigit() else None
+        tr = run(["sysctl", "-n", "sysctl.proc_translated"], capture=True, check=False).stdout.strip()
+        pl["rosetta"] = tr == "1"
+    try:
+        st = os.statvfs(STUDIO)
+        pl["disco_livre_gb"] = round(st.f_bavail * st.f_frsize / 1073741824.0, 1)
+    except OSError:
+        pass
+
+    def ver(cmd, rx=r"(\d+(?:\.\d+)+)"):
+        b = which(cmd[0])
+        if not b:
+            return None
+        r = run([b] + cmd[1:], capture=True, check=False)
+        m = re.search(rx, (r.stdout or "") + (r.stderr or ""))
+        return m.group(1) if m else "instalado"
+
+    ft = res["ferramentas"]
+    ft["ffmpeg"] = ver(["ffmpeg", "-version"])
+    ft["ffprobe"] = ver(["ffprobe", "-version"])
+    ft["node"] = ver(["node", "--version"])
+    ft["npm"] = ver(["npm", "--version"])
+    ft["python3"] = platform.python_version()
+    ft["imagemagick"] = ver(["magick", "-version"]) or ver(["convert", "-version"])
+    ft["git"] = ver(["git", "--version"])
+    ft["scenedetect"] = ver(["scenedetect", "version"], r"PySceneDetect\s+v?([\d.]+)")
+    ft["jq"] = ver(["jq", "--version"])
+    ft["claude"] = ver(["claude", "--version"])
+    if which("ffmpeg"):
+        enc, fil = encoders(), filtros()
+        res["ffmpeg"]["encoders"] = dict((e, e in enc) for e in [
+            "libx264", "libx265", "prores_ks", "h264_videotoolbox", "hevc_videotoolbox",
+            "prores_videotoolbox", "aac", "aac_at", "pcm_s24le"])
+        res["ffmpeg"]["filtros"] = dict((f, f in fil) for f in [
+            "drawtext", "subtitles", "xfade", "acrossfade", "loudnorm", "ebur128", "sidechaincompress",
+            "afftdn", "lut3d", "zscale", "tonemap", "blackdetect", "silencedetect", "zoompan"])
+    wb, wm = whisper_backend()
+    res["whisper"] = {"backend": wb, "modelo": wm}
+    rd = P("remotion")
+    res["remotion"] = {"projeto": os.path.isdir(rd),
+                       "dependencias": os.path.isdir(os.path.join(rd, "node_modules", "remotion"))}
+    mcp = P(".mcp.json")
+    res["remotion"]["mcp_configurado"] = os.path.exists(mcp) and "remotion.dev/mcp" in open(mcp).read()
+
+    essenciais = ["ffmpeg", "ffprobe", "imagemagick", "node", "git"]
+    faltando = [k for k in essenciais if not ft.get(k)]
+    if not res["ffmpeg"].get("filtros", {}).get("drawtext"):
+        faltando.append("ffmpeg com drawtext (libfreetype)")
+    if not res["ffmpeg"].get("filtros", {}).get("subtitles"):
+        faltando.append("ffmpeg com libass (subtitles)")
+    res["faltando"] = faltando
+    if a.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        if not a.curto:
+            print("Studio Audiovisual — %s" % STUDIO)
+            for k, v in pl.items():
+                print("  %-16s %s" % (k, v))
+        for k, v in ft.items():
+            if a.curto and v:
+                continue
+            print("  %-16s %s" % (k, v or "AUSENTE"))
+        if not a.curto:
+            for grupo in ("encoders", "filtros"):
+                d = res["ffmpeg"].get(grupo, {})
+                print("  %-16s %s" % (grupo, " ".join(("%s" if v else "-%s") % k for k, v in d.items())))
+            print("  %-16s %s (%s)" % ("whisper", wb or "AUSENTE", wm or "sem modelo"))
+            print("  %-16s projeto=%s deps=%s mcp=%s" % ("remotion", res["remotion"]["projeto"],
+                  res["remotion"]["dependencias"], res["remotion"]["mcp_configurado"]))
+        if IS_MAC and pl.get("arquitetura") != "arm64":
+            aviso("Este Mac não é Apple Silicon (ou o terminal roda sob Rosetta).")
+        if faltando:
+            aviso("Faltando: " + ", ".join(faltando))
+        else:
+            ok("Dependências essenciais OK")
+    return 1 if faltando else 0
+
+
+# ---------------------------------------------------------------- ingerir
+def cmd_ingerir(a):
+    pd = proj_dir(a.projeto, criar=True)
+    fontes = a.fontes or [P(ENTRADA)]
+    arquivos = []
+    for f in fontes:
+        f = os.path.abspath(f)
+        if os.path.isdir(f):
+            arquivos += listar_midia(f)
+        elif os.path.isfile(f) and tipo_midia(f):
+            arquivos.append(f)
+        else:
+            aviso("Ignorado (não é mídia suportada): %s" % f)
+    if not arquivos:
+        raise SAError("Nenhuma mídia encontrada em: %s" % ", ".join(fontes))
+    man_path = os.path.join(pd, "analise", "manifesto.json")
+    manifesto = json.load(open(man_path)) if os.path.exists(man_path) else []
+    hashes = dict((m["sha256"], m) for m in manifesto)
+    novos = 0
+    for src in arquivos:
+        h = sha256(src)
+        if h in hashes:
+            info("Já ingerido (mesmo conteúdo): %s" % os.path.basename(src))
+            continue
+        dst = os.path.join(pd, "originais", os.path.basename(src))
+        dst = nao_sobrescrever(dst)
+        shutil.copy2(src, dst)
+        if sha256(dst) != h:
+            os.chmod(dst, 0o644)
+            os.remove(dst)
+            raise SAError("Checksum divergente ao copiar %s — cópia descartada." % src)
+        os.chmod(dst, 0o444)
+        reg = {"arquivo": os.path.basename(dst), "origem": src, "sha256": h,
+               "bytes": os.path.getsize(dst), "ingerido_em": agora(), "tipo": tipo_midia(dst)}
+        manifesto.append(reg)
+        hashes[h] = reg
+        novos += 1
+        ok("Copiado (somente-leitura, sha256 verificado): %s" % os.path.basename(dst))
+    with open(man_path, "w") as f:
+        json.dump(manifesto, f, indent=2, ensure_ascii=False)
+    info("Originais em 01_ENTRADA foram preservados (nada movido ou apagado).")
+    ok("%d arquivo(s) novo(s) no projeto %s" % (novos, proj_nome(pd)))
+    return 0
+
+
+# ---------------------------------------------------------------- analisar
+def folha_contato_video(path, mi, dst, n=12):
+    dur = max(mi.get("duracao") or 1, 0.5)
+    cols = 4
+    rows = int(math.ceil(n / float(cols)))
+    vf = ("fps=%f,scale=480:-2,drawtext=fontfile=%s:text='%%{pts\\:hms}':x=8:y=h-th-8:fontsize=20:"
+          "fontcolor=white:box=1:boxcolor=black@0.6,tile=%dx%d:padding=4:margin=4"
+          % (n / dur, esc_opt(fonte_padrao() or ""), cols, rows)) if fonte_padrao() else \
+        "fps=%f,scale=480:-2,tile=%dx%d:padding=4:margin=4" % (n / dur, cols, rows)
+    pre = []
+    cf = filtro_cor_entrada(mi)
+    if cf:
+        vf = cf + "," + vf
+    run([ffmpeg_bin(), "-y", "-v", "error"] + pre + ["-i", path, "-vf", vf, "-frames:v", "1", "-q:v", "3", dst])
+
+
+def cmd_analisar(a):
+    pd = proj_dir(a.projeto)
+    arquivos = listar_midia(os.path.join(pd, "originais"))
+    if not arquivos:
+        raise SAError("Projeto sem originais. Rode: sa ingerir %s" % a.projeto)
+    itens, fotos_deriv = [], []
+    for f in arquivos:
+        mi = media_info(f)
+        info("Analisando %s (%s)" % (mi["arquivo"], mi.get("tipo")))
+        if mi["tipo"] == "video" and "erro" not in mi:
+            dst = os.path.join(pd, "analise", os.path.splitext(mi["arquivo"])[0] + "_contato.jpg")
+            try:
+                folha_contato_video(f, mi, dst)
+                mi["folha_contato"] = os.path.relpath(dst, pd)
+            except SAError as e:
+                mi["aviso_contato"] = str(e).splitlines()[0]
+            if mi.get("tem_audio") and a.loudness:
+                try:
+                    m = loudnorm_medir(f)
+                    mi["loudness_lufs"] = float(m["input_i"])
+                    mi["true_peak_db"] = float(m["input_tp"])
+                except SAError:
+                    pass
+        elif mi["tipo"] == "foto":
+            try:
+                d = derivado_foto(pd, f)
+                mi["derivado"] = os.path.relpath(d, pd)
+                dm = media_info(d)
+                mi["largura"], mi["altura"] = dm.get("largura"), dm.get("altura")
+                mi["orientacao"] = dm.get("orientacao")
+                fotos_deriv.append(d)
+            except SAError as e:
+                mi["erro"] = str(e).splitlines()[0]
+        itens.append(mi)
+    if fotos_deriv and tem_imagemagick():
+        dst = os.path.join(pd, "analise", "fotos_contato.jpg")
+        args = ["montage"] + fotos_deriv[:60] + ["-auto-orient", "-thumbnail", "360x360", "-geometry", "+6+6",
+                                                  "-tile", "6x", "-background", "#222222", "-fill", "white",
+                                                  "-label", "%f", dst]
+        try:
+            if which("magick"):
+                run(["magick"] + args)
+            else:
+                # IM6: -label precisa vir antes dos arquivos
+                run(["montage", "-label", "%f"] + fotos_deriv[:60] + args[len(fotos_deriv[:60]) + 1:-3] + [dst])
+        except SAError as e:
+            aviso("Folha de contato das fotos falhou: %s" % str(e).splitlines()[0])
+
+    # avisos e sugestões
+    avisos = []
+    videos = [i for i in itens if i["tipo"] == "video" and "erro" not in i]
+    for i in itens:
+        if "erro" in i:
+            avisos.append("%s: não pôde ser lido (%s)" % (i["arquivo"], i["erro"]))
+        if i.get("hdr"):
+            avisos.append("%s: HDR (%s) — será convertido para SDR Rec.709 com tone-mapping." % (i["arquivo"], i["color_transfer"]))
+        if i.get("vfr"):
+            avisos.append("%s: taxa de quadros variável — será convertida para CFR na montagem." % i["arquivo"])
+        if i["tipo"] in ("video", "foto") and i.get("largura") and max(i["largura"], i["altura"]) < 3840:
+            avisos.append("%s: %dx%d, abaixo de 4K — haverá upscale no master 4K (perda de nitidez)." % (i["arquivo"], i["largura"], i["altura"]))
+        if i["tipo"] == "video" and not i.get("tem_audio"):
+            avisos.append("%s: sem áudio." % i["arquivo"])
+    fpss = [round(i["fps"]) for i in videos if i.get("fps")]
+    fps_sug = max(set(fpss), key=fpss.count) if fpss else 30
+    if fps_sug not in (24, 25, 30, 50, 60):
+        fps_sug = 30
+    resumo = {
+        "projeto": proj_nome(pd), "gerado_em": agora(),
+        "videos": len(videos), "fotos": len([i for i in itens if i["tipo"] == "foto"]),
+        "audios": len([i for i in itens if i["tipo"] == "audio"]),
+        "duracao_total_videos": round(sum(i.get("duracao") or 0 for i in videos), 2),
+        "orientacoes": dict((o, len([i for i in itens if i.get("orientacao") == o])) for o in ("horizontal", "vertical", "quadrado")),
+        "fps_sugerido": fps_sug, "avisos": avisos,
+    }
+    out = {"resumo": resumo, "midias": itens}
+    with open(os.path.join(pd, "analise", "midia.json"), "w") as f:
+        json.dump(out, f, indent=2, ensure_ascii=False)
+    L = ["# Análise de mídia — %s" % proj_nome(pd), "", "Gerado em %s" % agora(), "",
+         "- Vídeos: %d (%s no total) · Fotos: %d · Áudios: %d" % (resumo["videos"], fmt_tc(resumo["duracao_total_videos"]), resumo["fotos"], resumo["audios"]),
+         "- Orientações: %s" % ", ".join("%s %d" % kv for kv in resumo["orientacoes"].items()),
+         "- FPS sugerido para o projeto: %s" % fps_sug, "",
+         "| Arquivo | Tipo | Resolução | FPS | Duração | Codec | Cor | Áudio | Folha |",
+         "|---|---|---|---|---|---|---|---|---|"]
+    for i in itens:
+        L.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            i["arquivo"], i["tipo"], ("%sx%s" % (i.get("largura"), i.get("altura"))) if i.get("largura") else "-",
+            i.get("fps", "-"), fmt_tc(i["duracao"]) if i.get("duracao") else "-", i.get("vcodec") or i.get("acodec") or "-",
+            ("HDR " + str(i.get("color_transfer"))) if i.get("hdr") else (i.get("color_primaries") or "-"),
+            ("%sch %sHz" % (i.get("canais"), i.get("taxa_hz"))) if i.get("tem_audio") else "-",
+            i.get("folha_contato") or i.get("derivado") or "-"))
+    L += ["", "## Avisos", ""] + (["- " + x for x in avisos] or ["- nenhum"])
+    with open(os.path.join(pd, "analise", "relatorio.md"), "w") as f:
+        f.write("\n".join(L) + "\n")
+    ok("Relatório: %s" % os.path.join(pd, "analise", "relatorio.md"))
+    ok("Folhas de contato em %s (abra as imagens para avaliar o conteúdo)" % os.path.join(pd, "analise"))
+    return 0
+
+
+# ---------------------------------------------------------------- proxy
+def cmd_proxy(a):
+    pd = proj_dir(a.projeto)
+    vids = listar_midia(os.path.join(pd, "originais"), ("video",))
+    for v in vids:
+        dst = os.path.join(pd, "proxies", os.path.splitext(os.path.basename(v))[0] + "_proxy.mp4")
+        if os.path.exists(dst) and not a.refazer:
+            info("Proxy já existe: %s" % os.path.basename(dst))
+            continue
+        mi = media_info(v)
+        vf = ["scale='if(gt(iw,ih),%d,-2)':'if(gt(iw,ih),-2,%d)'" % (a.largura, a.largura), "format=yuv420p"]
+        cf = filtro_cor_entrada(mi)
+        if cf:
+            vf.insert(0, cf)
+        cmd = [ffmpeg_bin(), "-y", "-v", "error", "-i", v, "-vf", ",".join(vf)]
+        if usar_hw() and "h264_videotoolbox" in encoders():
+            cmd += ["-c:v", "h264_videotoolbox", "-b:v", "4M"]
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "26"]
+        cmd += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dst]
+        run(cmd)
+        ok("Proxy: %s" % os.path.relpath(dst, pd))
+    return 0
+
+
+# ---------------------------------------------------------------- cenas
+def cmd_cenas(a):
+    pd = proj_dir(a.projeto)
+    vids = listar_midia(os.path.join(pd, "originais"), ("video",))
+    todas = {}
+    for v in vids:
+        stem = os.path.splitext(os.path.basename(v))[0]
+        px = os.path.join(pd, "proxies", stem + "_proxy.mp4")
+        src = px if os.path.exists(px) else v
+        outd = os.path.join(pd, "cenas", stem)
+        os.makedirs(outd, exist_ok=True)
+        cenas = []
+        if which("scenedetect") and not a.ffmpeg:
+            run(["scenedetect", "-q", "-i", src, "-o", outd, "detect-adaptive",
+                 "list-scenes", "-f", stem + "_cenas.csv", "-s",
+                 "save-images", "-n", "1", "-f", "$VIDEO_NAME-cena-$SCENE_NUMBER"])
+            csvp = os.path.join(outd, stem + "_cenas.csv")
+            if os.path.exists(csvp):
+                with open(csvp) as fh:
+                    for row in csv.DictReader(fh):
+                        n = int(row["Scene Number"])
+                        cenas.append({"cena": n, "inicio": float(row["Start Time (seconds)"]),
+                                      "fim": float(row["End Time (seconds)"]),
+                                      "duracao": float(row["Length (seconds)"])})
+            metodo = "pyscenedetect/adaptive"
+        else:
+            r = run([ffmpeg_bin(), "-hide_banner", "-i", src, "-vf",
+                     "select='gt(scene,%s)',showinfo" % a.limiar, "-f", "null", "-"], capture=True)
+            cortes = [float(x) for x in re.findall(r"pts_time:([\d.]+)", r.stderr)]
+            dur = media_info(v).get("duracao") or 0
+            pontos = [0.0] + cortes + [dur]
+            for i in range(len(pontos) - 1):
+                if pontos[i + 1] - pontos[i] > 0.04:
+                    cenas.append({"cena": len(cenas) + 1, "inicio": round(pontos[i], 3),
+                                  "fim": round(pontos[i + 1], 3), "duracao": round(pontos[i + 1] - pontos[i], 3)})
+            metodo = "ffmpeg/scene>%s" % a.limiar
+        if not cenas:
+            dur = media_info(v).get("duracao") or 0
+            cenas = [{"cena": 1, "inicio": 0.0, "fim": dur, "duracao": dur}]
+        for c in cenas:
+            img = os.path.join(outd, "%s-cena-%03d-01.jpg" % (stem, c["cena"]))
+            if not os.path.exists(img):
+                t = c["inicio"] + c["duracao"] / 2.0
+                run([ffmpeg_bin(), "-y", "-v", "error", "-ss", "%.3f" % t, "-i", src, "-frames:v", "1",
+                     "-vf", "scale=480:-2", "-q:v", "3", img], check=False)
+            if os.path.exists(img):
+                c["imagem"] = os.path.relpath(img, pd)
+        todas[os.path.basename(v)] = {"metodo": metodo, "cenas": cenas}
+        ok("%s: %d cena(s) [%s]" % (os.path.basename(v), len(cenas), metodo))
+    with open(os.path.join(pd, "cenas", "cenas.json"), "w") as f:
+        json.dump(todas, f, indent=2, ensure_ascii=False)
+    return 0
+
+
+# ---------------------------------------------------------------- EDL
+TRANS_FFMPEG = set("""fade wipeleft wiperight wipeup wipedown slideleft slideright slideup slidedown circlecrop
+rectcrop distance fadeblack fadewhite radial smoothleft smoothright smoothup smoothdown circleopen circleclose
+vertopen vertclose horzopen horzclose dissolve pixelize diagtl diagtr diagbl diagbr hlslice hrslice vuslice
+vdslice hblur fadegrays wipetl wipetr wipebl wipebr squeezeh squeezev zoomin""".split())
+
+
+def carregar_edl(pd, caminho=None):
+    f = caminho or os.path.join(pd, "edl.json")
+    if not os.path.exists(f):
+        raise SAError("EDL não encontrado: %s (veja scripts/exemplos/edl_exemplo.json)" % f)
+    with open(f) as fh:
+        edl = json.load(fh)
+    if not edl.get("clipes"):
+        raise SAError("EDL sem clipes.")
+    edl.setdefault("resolucao", [3840, 2160])
+    edl.setdefault("fps", 30)
+    edl.setdefault("enquadramento", "cobrir")
+    edl.setdefault("transicao_padrao", {"tipo": "fade", "duracao": 0.5})
+    edl.setdefault("titulos", [])
+    edl.setdefault("audio", {})
+    return edl, f
+
+
+def linha_do_tempo(pd, edl, previa=False):
+    """Resolve fontes, durações e posições na linha do tempo."""
+    clipes, t = [], 0.0
+    padrao = edl["transicao_padrao"]
+    for i, c in enumerate(edl["clipes"]):
+        ref = c.get("fonte") or c.get("foto") or c.get("video")
+        if not ref:
+            raise SAError("Clipe %d sem 'fonte'." % (i + 1))
+        usar, original = resolver_fonte_edl(pd, ref, previa)
+        checar_licenca(original)
+        tipo = tipo_midia(original)
+        if tipo == "foto":
+            usar = derivado_foto(pd, original)
+            mi = media_info(usar)
+            dur = float(c.get("duracao", 4))
+            ent = 0.0
+        elif tipo == "video":
+            mi = media_info(original)
+            fdur = mi.get("duracao") or 0
+            ent = float(c.get("entrada", 0))
+            sai = float(c.get("saida", fdur))
+            sai = min(sai, fdur) if fdur else sai
+            dur = sai - ent
+        else:
+            raise SAError("Clipe %d não é vídeo nem foto: %s" % (i + 1, ref))
+        vel = float(c.get("velocidade", 1.0) or 1.0)
+        if vel <= 0:
+            raise SAError("Clipe %d: velocidade deve ser > 0." % (i + 1))
+        dur_fonte = dur
+        if tipo == "video":
+            dur = dur_fonte / vel
+        if dur <= 0.05:
+            raise SAError("Clipe %d com duração inválida (%.3fs)." % (i + 1, dur))
+        tr = c.get("transicao", padrao) if i > 0 else None
+        if isinstance(tr, str):
+            tr = {"tipo": tr, "duracao": padrao.get("duracao", 0.5)}
+        if tr:
+            tr = dict(tr)
+            if tr.get("tipo") in (None, "corte", "cut", "nenhuma"):
+                tr = {"tipo": "corte", "duracao": 0.0}
+            elif tr["tipo"] not in TRANS_FFMPEG:
+                raise SAError("Transição desconhecida '%s'. Use: corte, %s" % (tr["tipo"], ", ".join(sorted(TRANS_FFMPEG))))
+            tr["duracao"] = float(tr.get("duracao", 0.5))
+            prev = clipes[-1]["duracao"]
+            tr["duracao"] = min(tr["duracao"], dur / 2.0, prev / 2.0)
+        inicio = t - (tr["duracao"] if tr else 0.0)
+        clipes.append({"i": i, "ref": ref, "usar": usar, "original": original, "tipo": tipo, "mi": mi,
+                       "entrada": ent, "duracao": dur, "dur_fonte": dur_fonte, "vel": vel, "transicao": tr, "inicio": inicio,
+                       "fim": inicio + dur, "cfg": c})
+        t = inicio + dur
+    return clipes, t
+
+
+def cadeia_atempo(vel):
+    if abs(vel - 1.0) < 1e-6:
+        return ""
+    partes, v = [], vel
+    while v > 2.0:
+        partes.append("atempo=2.0")
+        v /= 2.0
+    while v < 0.5:
+        partes.append("atempo=0.5")
+        v /= 0.5
+    partes.append("atempo=%.5f" % v)
+    return ",".join(partes) + ","
+
+
+def filtro_enquadrar(W, H, modo, foco=0.5):
+    if modo == "conter":
+        return ("split=2[bg][fg];[bg]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+                "gblur=sigma=40,eq=brightness=-0.08[bgb];[fg]scale=%d:%d:force_original_aspect_ratio=decrease[fgs];"
+                "[bgb][fgs]overlay=(W-w)/2:(H-h)/2" % (W, H, W, H, W, H))
+    return ("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d:(iw-%d)*%s:(ih-%d)*%s"
+            % (W, H, W, H, W, foco, H, foco))
+
+
+def filtro_kenburns(W, H, F, dur, efeito):
+    frames = max(1, int(round(dur * F)))
+    up = 1.15
+    if efeito in ("zoom_in", "zoom_out"):
+        z = "1+0.12*on/%d" % frames if efeito == "zoom_in" else "1.12-0.12*on/%d" % frames
+        return ("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+                "zoompan=z='%s':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=%dx%d:fps=%d"
+                % (W * 2, H * 2, W * 2, H * 2, z, W, H, F))
+    if efeito in ("pan_esq", "pan_dir"):
+        x = "(iw-ow)*t/%f" % dur if efeito == "pan_dir" else "(iw-ow)*(1-t/%f)" % dur
+        return ("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d:'%s':(ih-oh)/2"
+                % (int(W * up), int(H * up), W, H, x))
+    return None
+
+
+def construir_grafo(pd, edl, clipes, total, previa, tmpdir):
+    W, H = [int(x) for x in edl["resolucao"]]
+    if previa:
+        fator = 960.0 / max(W, H)
+        W, H = int(round(W * fator / 2) * 2), int(round(H * fator / 2) * 2)
+    F = int(edl["fps"])
+    entradas, fg = [], []
+    modo = edl["enquadramento"]
+    for k, c in enumerate(clipes):
+        cfg = c["cfg"]
+        if c["tipo"] == "foto":
+            entradas += ["-loop", "1", "-framerate", str(F), "-t", "%.3f" % c["duracao"], "-i", c["usar"]]
+        else:
+            entradas += ["-ss", "%.3f" % c["entrada"], "-t", "%.3f" % c["dur_fonte"], "-i", c["usar"]]
+        vf = []
+        cf = filtro_cor_entrada(c["mi"]) if c["tipo"] == "video" and c["usar"] == c["original"] else None
+        if cf:
+            vf.append(cf)
+        kb = filtro_kenburns(W, H, F, c["duracao"], cfg.get("kenburns", "zoom_in" if c["tipo"] == "foto" else None)) \
+            if c["tipo"] == "foto" and cfg.get("kenburns", "zoom_in") not in (None, "nenhum") else None
+        if kb:
+            vf.append(kb)
+        else:
+            vf.append(filtro_enquadrar(W, H, cfg.get("enquadramento", modo), cfg.get("foco", 0.5)))
+        if c["tipo"] == "video" and c["vel"] != 1.0:
+            vf.append("setpts=(PTS-STARTPTS)/%s" % c["vel"])
+        vf += ["fps=%d" % F, "setsar=1", "format=yuv422p10le", "trim=duration=%.3f" % c["duracao"], "setpts=PTS-STARTPTS", "settb=1/%d" % F]
+        fg.append("[%d:v]%s[v%d]" % (k, ",".join(vf), k))
+        vol = float(cfg.get("volume", 1.0))
+        if c["tipo"] == "video" and c["mi"].get("tem_audio") and vol > 0 and not cfg.get("mudo"):
+            fg.append("[%d:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=%s,%s"
+                      "atrim=duration=%.3f,apad=whole_dur=%.3f,asetpts=PTS-STARTPTS[a%d]"
+                      % (k, vol, cadeia_atempo(c["vel"]), c["duracao"], c["duracao"], k))
+        else:
+            fg.append("anullsrc=r=48000:cl=stereo,atrim=duration=%.3f,aformat=sample_fmts=fltp:channel_layouts=stereo[a%d]"
+                      % (c["duracao"], k))
+    # encadeamento com transições
+    vacc, aacc, comp = "v0", "a0", clipes[0]["duracao"]
+    for k in range(1, len(clipes)):
+        tr = clipes[k]["transicao"]
+        vo, ao = "vx%d" % k, "ax%d" % k
+        if tr["tipo"] == "corte" or tr["duracao"] <= 0.01:
+            fg.append("[%s][v%d]concat=n=2:v=1:a=0,settb=1/%d[%s]" % (vacc, k, F, vo))
+            fg.append("[%s][a%d]concat=n=2:v=0:a=1[%s]" % (aacc, k, ao))
+            comp += clipes[k]["duracao"]
+        else:
+            off = comp - tr["duracao"]
+            fg.append("[%s][v%d]xfade=transition=%s:duration=%.3f:offset=%.3f[%s]" % (vacc, k, tr["tipo"], tr["duracao"], off, vo))
+            fg.append("[%s][a%d]acrossfade=d=%.3f:c1=tri:c2=tri[%s]" % (aacc, k, tr["duracao"], ao))
+            comp += clipes[k]["duracao"] - tr["duracao"]
+        vacc, aacc = vo, ao
+    # cor global
+    cor = edl.get("cor") or {}
+    cadeia = []
+    eqp = cor.get("eq") or {}
+    if eqp:
+        cadeia.append("eq=contrast=%s:brightness=%s:saturation=%s:gamma=%s" % (
+            eqp.get("contraste", 1), eqp.get("brilho", 0), eqp.get("saturacao", 1), eqp.get("gama", 1)))
+    if cor.get("lut"):
+        lut = cor["lut"] if os.path.isabs(cor["lut"]) else P(cor["lut"])
+        if not os.path.exists(lut):
+            raise SAError("LUT não encontrada: %s" % cor["lut"])
+        checar_licenca(lut)
+        cadeia.append("lut3d=file=%s" % esc_opt(lut))
+    if cor.get("vinheta"):
+        cadeia.append("vignette=PI/5")
+    # fade de abertura/encerramento
+    fi, fo = float(edl.get("fade_inicio", 0.5)), float(edl.get("fade_fim", 0.8))
+    if fi > 0:
+        cadeia.append("fade=t=in:st=0:d=%.3f" % fi)
+    if fo > 0:
+        cadeia.append("fade=t=out:st=%.3f:d=%.3f" % (max(0, total - fo), fo))
+    # títulos (drawtext)
+    remotion_overlays = []
+    for n, t in enumerate(edl.get("titulos", [])):
+        if t.get("remotion"):
+            remotion_overlays.append(t)
+            continue
+        cadeia.append(drawtext_titulo(t, W, H, tmpdir, n))
+    if cadeia:
+        fg.append("[%s]%s[vcor]" % (vacc, ",".join(cadeia)))
+        vacc = "vcor"
+    # overlays Remotion (motion design pré-renderizado com alfa)
+    idx = len(clipes)
+    for n, t in enumerate(remotion_overlays):
+        ov = os.path.join(tmpdir, "remotion_%d.mov" % n)
+        dur_t = float(t.get("fim", t.get("inicio", 0) + 3)) - float(t.get("inicio", 0))
+        renderizar_remotion(t["remotion"], t.get("props", {}), ov, W, H, F, dur_t, alfa=True)
+        entradas += ["-i", ov]
+        fg.append("[%d:v]setpts=PTS-STARTPTS+%.3f/TB[ov%d]" % (idx, float(t.get("inicio", 0)), n))
+        fg.append("[%s][ov%d]overlay=eof_action=pass:format=auto[vo%d]" % (vacc, n, n))
+        vacc = "vo%d" % n
+        idx += 1
+    # trilha sonora com ducking
+    au = edl.get("audio") or {}
+    if au.get("musica"):
+        mus = au["musica"] if os.path.isabs(au["musica"]) else P(au["musica"])
+        if not os.path.exists(mus):
+            mus = os.path.join(pd, au["musica"])
+        if not os.path.exists(mus):
+            raise SAError("Música não encontrada: %s" % au["musica"])
+        if dentro_de(mus, P(ASSETS)):
+            checar_licenca(mus)
+        elif not au.get("licenca"):
+            raise SAError("Música fora de 03_ASSETS precisa do campo audio.licenca no EDL (origem/licença).")
+        entradas += ["-stream_loop", "-1", "-i", mus]
+        vm = float(au.get("volume_musica", 0.3))
+        fg.append("[%d:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=%s,"
+                  "atrim=duration=%.3f,afade=t=in:d=1,afade=t=out:st=%.3f:d=2,asetpts=PTS-STARTPTS[mus]"
+                  % (idx, vm, total, max(0, total - 2)))
+        orig_vol = float(au.get("volume_original", 1.0))
+        fg.append("[%s]volume=%s[orig]" % (aacc, orig_vol))
+        if au.get("ducking", True) and orig_vol > 0:
+            fg.append("[orig]asplit=2[orig1][sc]")
+            fg.append("[mus][sc]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=500[musd]")
+            fg.append("[orig1][musd]amix=inputs=2:duration=first:normalize=0[amix]")
+        else:
+            fg.append("[orig][mus]amix=inputs=2:duration=first:normalize=0[amix]")
+        aacc = "amix"
+        idx += 1
+    fg.append("[%s]alimiter=limit=0.95:level=disabled[aout]" % aacc)
+    return entradas, ";".join(fg), vacc, "aout", (W, H, F)
+
+
+def drawtext_titulo(t, W, H, tmpdir, n):
+    txtf = os.path.join(tmpdir, "titulo_%d.txt" % n)
+    with open(txtf, "w") as f:
+        f.write(t["texto"])
+    ini, fim = float(t.get("inicio", 0)), float(t.get("fim", float(t.get("inicio", 0)) + 3))
+    fd = float(t.get("fade", 0.4))
+    estilo = t.get("estilo", "centro")
+    base = min(W, H)  # vertical ou horizontal: dimensiona pelo lado menor
+    tam = int(t.get("tamanho", base * (0.075 if estilo == "centro" else 0.045)))
+    maior_linha = max(len(l) for l in t["texto"].splitlines() or [""])
+    if maior_linha:
+        tam = min(tam, int(W * 0.86 / (maior_linha * 0.56)))  # nunca ultrapassa ~86% da largura
+    fonte = t.get("fonte")
+    if fonte:
+        fonte = fonte if os.path.isabs(fonte) else P(fonte)
+        checar_licenca(fonte)
+    else:
+        fonte = fonte_padrao()
+    cor = t.get("cor", "white")
+    pos = {
+        "centro": ("(w-text_w)/2", "(h-text_h)/2"),
+        "inferior": ("(w-text_w)/2", "h-text_h-h*0.12"),
+        "superior": ("(w-text_w)/2", "h*0.10"),
+        "terco_inferior": ("w*0.06", "h-text_h-h*0.14"),
+    }.get(estilo, ("(w-text_w)/2", "(h-text_h)/2"))
+    alpha = "if(lt(t,%.3f),(t-%.3f)/%.3f,if(gt(t,%.3f),(%.3f-t)/%.3f,1))" % (ini + fd, ini, fd, fim - fd, fim, fd)
+    partes = ["drawtext=textfile=%s" % esc_opt(txtf), "fontcolor=%s" % cor, "fontsize=%d" % tam,
+              "x=%s" % pos[0], "y=%s" % pos[1], "enable='between(t,%.3f,%.3f)'" % (ini, fim),
+              "alpha='%s'" % alpha, "line_spacing=%d" % int(tam * 0.25)]
+    if fonte:
+        partes.insert(1, "fontfile=%s" % esc_opt(fonte))
+    if estilo == "terco_inferior" or t.get("caixa"):
+        partes += ["box=1", "boxcolor=black@0.55", "boxborderw=%d" % int(tam * 0.45)]
+    else:
+        partes += ["shadowcolor=black@0.6", "shadowx=%d" % max(2, tam // 30), "shadowy=%d" % max(2, tam // 30)]
+    return ":".join(partes)
+
+
+def hash_aprovacao(pd, edl_path):
+    rot = os.path.join(pd, "roteiro.md")
+    return {"edl": sha256(edl_path), "roteiro": sha256(rot) if os.path.exists(rot) else None}
+
+
+def cmd_aprovar(a):
+    pd = proj_dir(a.projeto)
+    edl, edl_path = carregar_edl(pd)
+    if not os.path.exists(os.path.join(pd, "roteiro.md")):
+        raise SAError("Crie roteiro.md antes de aprovar.")
+    linha_do_tempo(pd, edl)  # valida fontes e licenças antes de aprovar
+    reg = {"aprovado": True, "aprovado_em": agora(), "hash": hash_aprovacao(pd, edl_path),
+           "observacao": a.obs or "", "por": os.environ.get("USER", "usuario")}
+    with open(os.path.join(pd, "aprovacao.json"), "w") as f:
+        json.dump(reg, f, indent=2, ensure_ascii=False)
+    ok("Roteiro e EDL aprovados para %s. Qualquer alteração posterior exige nova aprovação." % proj_nome(pd))
+    return 0
+
+
+def checar_aprovacao(pd, edl_path):
+    f = os.path.join(pd, "aprovacao.json")
+    if not os.path.exists(f):
+        raise SAError("Montagem final bloqueada: roteiro/EDL ainda não aprovados.\n"
+                      "Mostre roteiro.md e storyboard ao usuário, peça aprovação e rode `sa aprovar %s`.\n"
+                      "(Para uma prévia de baixa resolução use `sa montar %s --previa`.)" % (proj_nome(pd), proj_nome(pd)))
+    reg = json.load(open(f))
+    if reg.get("hash") != hash_aprovacao(pd, edl_path):
+        raise SAError("roteiro.md ou edl.json mudaram depois da aprovação de %s. Peça nova aprovação." % reg.get("aprovado_em"))
+
+
+def args_master(codec="prores"):
+    if usar_hw() and "prores_videotoolbox" in encoders():
+        return ["-c:v", "prores_videotoolbox", "-profile:v", "hq", "-pix_fmt", "p210le"]
+    return ["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le"]
+
+
+TAG_709 = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+
+
+def cmd_montar(a):
+    pd = proj_dir(a.projeto)
+    edl, edl_path = carregar_edl(pd, a.edl)
+    if not a.previa:
+        checar_aprovacao(pd, edl_path)
+    clipes, total = linha_do_tempo(pd, edl, a.previa)
+    tmpdir = os.path.join(pd, "edicao", "tmp")
+    os.makedirs(tmpdir, exist_ok=True)
+    entradas, grafo, vout, aout, (W, H, F) = construir_grafo(pd, edl, clipes, total, a.previa, tmpdir)
+    with open(os.path.join(tmpdir, "filtergraph.txt"), "w") as f:
+        f.write(grafo.replace(";", ";\n"))
+    if a.previa:
+        dst = nao_sobrescrever(os.path.join(pd, "edicao", "previa.mp4"))
+        enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+               "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]
+    else:
+        dst = nao_sobrescrever(os.path.join(pd, "edicao", "montagem_master.mov"))
+        enc = args_master() + ["-c:a", "pcm_s24le"]
+    info("Montando %d clipes · %dx%d@%d · %s%s" % (len(clipes), W, H, F, fmt_tc(total), " (prévia)" if a.previa else ""))
+    cmd = [ffmpeg_bin(), "-y", "-hide_banner", "-v", "error"] + entradas + \
+          ["-filter_complex", grafo, "-map", "[%s]" % vout, "-map", "[%s]" % aout,
+           "-r", str(F), "-t", "%.3f" % total] + enc + TAG_709 + [dst]
+    try:
+        run(cmd)
+    except SAError:
+        if "videotoolbox" in " ".join(enc):
+            aviso("Encoder de hardware falhou; repetindo com encoder de software.")
+            os.environ["SA_HW"] = "0"
+            enc = args_master() + ["-c:a", "pcm_s24le"]
+            cmd = cmd[:cmd.index("-t") + 2] + enc + TAG_709 + [dst]
+            run(cmd)
+        else:
+            raise
+    tl = [{"n": c["i"] + 1, "fonte": c["ref"], "tipo": c["tipo"], "entrada": round(c["entrada"], 3),
+           "duracao": round(c["duracao"], 3), "inicio_timeline": round(c["inicio"], 3),
+           "transicao": c["transicao"]} for c in clipes]
+    with open(os.path.join(pd, "edicao", "montagem.json"), "w") as f:
+        json.dump({"saida": dst, "duracao": round(total, 3), "resolucao": [W, H], "fps": F,
+                   "previa": bool(a.previa), "gerado_em": agora(), "linha_do_tempo": tl}, f, indent=2, ensure_ascii=False)
+    ok("Montagem: %s (%s)" % (dst, fmt_tc(total)))
+    return 0
+
+
+# ---------------------------------------------------------------- storyboard
+def cmd_storyboard(a):
+    pd = proj_dir(a.projeto)
+    edl, _ = carregar_edl(pd)
+    clipes, total = linha_do_tempo(pd, edl, previa=True)
+    outd = os.path.join(pd, "storyboard")
+    os.makedirs(outd, exist_ok=True)
+    W, H = [int(x) for x in edl["resolucao"]]
+    tw, th = (480, int(480 * H / W)) if W >= H else (int(360 * W / H), 360)
+    quadros = []
+    for c in clipes:
+        q = os.path.join(outd, "quadro_%02d.jpg" % (c["i"] + 1))
+        meio = c["entrada"] + c["duracao"] / 2.0
+        vf = filtro_enquadrar(tw, th, c["cfg"].get("enquadramento", edl["enquadramento"]), c["cfg"].get("foco", 0.5))
+        cf = filtro_cor_entrada(c["mi"]) if c["tipo"] == "video" and c["usar"] == c["original"] else None
+        if cf:
+            vf = cf + "," + vf
+        cmd = [ffmpeg_bin(), "-y", "-v", "error"] + (["-ss", "%.3f" % meio] if c["tipo"] == "video" else []) + \
+              ["-i", c["usar"], "-frames:v", "1", "-filter_complex", vf, "-q:v", "3", q]
+        run(cmd)
+        quadros.append((q, c))
+    md = ["# Storyboard — %s" % proj_nome(pd), "", "Duração total: %s · %dx%d @ %s fps" % (fmt_tc(total), W, H, edl["fps"]), "",
+          "![storyboard](storyboard.jpg)", "",
+          "| # | Tempo | Duração | Fonte | Trecho | Transição de entrada | Notas |", "|---|---|---|---|---|---|---|"]
+    for q, c in quadros:
+        tr = c["transicao"]
+        md.append("| %d | %s–%s | %.1fs | %s | %s | %s | %s |" % (
+            c["i"] + 1, fmt_tc(c["inicio"]), fmt_tc(c["fim"]), c["duracao"], c["ref"],
+            ("%s–%s" % (fmt_tc(c["entrada"]), fmt_tc(c["entrada"] + c["duracao"]))) if c["tipo"] == "video" else ("foto · " + str(c["cfg"].get("kenburns", "zoom_in"))),
+            ("%s %.1fs" % (tr["tipo"], tr["duracao"])) if tr else "abertura", c["cfg"].get("nota", "")))
+    if edl.get("titulos"):
+        md += ["", "## Títulos", ""] + ["- %s–%s · %s · \"%s\"" % (fmt_tc(t.get("inicio", 0)), fmt_tc(t.get("fim", 0)),
+                                                                  t.get("remotion") or t.get("estilo", "centro"), t.get("texto", t.get("props", {}).get("titulo", "")))
+                                       for t in edl["titulos"]]
+    au = edl.get("audio") or {}
+    if au.get("musica"):
+        md += ["", "## Áudio", "", "- Trilha: %s (volume %.2f, ducking %s)" % (au["musica"], float(au.get("volume_musica", 0.3)), au.get("ducking", True))]
+    with open(os.path.join(outd, "storyboard.md"), "w") as f:
+        f.write("\n".join(md) + "\n")
+    if tem_imagemagick():
+        args = []
+        for q, c in quadros:
+            tr = c["transicao"]
+            lab = "#%d  %s  (%.1fs)%s" % (c["i"] + 1, fmt_tc(c["inicio"]), c["duracao"],
+                                         ("  ← %s" % tr["tipo"]) if tr else "")
+            args += ["-label", lab, q]
+        dst = os.path.join(outd, "storyboard.jpg")
+        base = ["-tile", "4x", "-geometry", "+8+8", "-background", "#1b1b1b", "-fill", "#eeeeee", "-pointsize", "18",
+                "-title", "Storyboard %s — %s" % (proj_nome(pd), fmt_tc(total))]
+        if which("magick"):
+            run(["magick", "montage"] + args + base + [dst])
+        else:
+            run(["montage"] + args + base + [dst])
+        ok("Storyboard: %s" % dst)
+    ok("Storyboard (texto): %s" % os.path.join(outd, "storyboard.md"))
+    return 0
+
+
+# ---------------------------------------------------------------- título avulso
+def cmd_titulo(a):
+    proibido_escrever(a.saida)
+    mi = media_info(a.entrada)
+    W, H = mi["largura"], mi["altura"]
+    tmp = tempfile.mkdtemp(prefix="sa_titulo_")
+    t = {"texto": a.texto, "inicio": a.inicio, "fim": a.fim, "estilo": a.estilo, "cor": a.cor}
+    if a.tamanho:
+        t["tamanho"] = a.tamanho
+    if a.fonte:
+        t["fonte"] = a.fonte
+    dst = nao_sobrescrever(a.saida)
+    vf = drawtext_titulo(t, W, H, tmp, 0)
+    ext = os.path.splitext(dst)[1].lower()
+    enc = args_master() + ["-c:a", "copy"] if ext == ".mov" else \
+        ["-c:v", "libx264", "-crf", "16", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "copy"]
+    run([ffmpeg_bin(), "-y", "-v", "error", "-i", a.entrada, "-vf", vf] + enc + [dst])
+    shutil.rmtree(tmp, ignore_errors=True)
+    ok("Título aplicado: %s" % dst)
+    return 0
+
+
+# ---------------------------------------------------------------- áudio
+def cmd_audio(a):
+    proibido_escrever(a.saida)
+    dst = nao_sobrescrever(a.saida)
+    mi = media_info(a.entrada)
+    af = []
+    if a.limpar:
+        af += ["highpass=f=80", "afftdn=nr=12:nf=-30:tn=1"]
+    if a.voz:
+        af += ["equalizer=f=250:t=q:w=1.2:g=-2", "equalizer=f=3500:t=q:w=1.0:g=3",
+               "acompressor=threshold=-20dB:ratio=3:attack=10:release=200:makeup=2"]
+    pre = ",".join(af) if af else None
+    inputs = ["-i", a.entrada]
+    fc = None
+    if a.musica:
+        checar_licenca(a.musica)
+        inputs += ["-stream_loop", "-1", "-i", a.musica]
+        dur = mi.get("duracao") or 0
+        voz = "[0:a]" + (pre + "," if pre else "") + "aresample=48000[voz]"
+        mus = ("[1:a]aresample=48000,volume=%s,atrim=duration=%.3f,afade=t=in:d=1,afade=t=out:st=%.3f:d=2[mus]"
+               % (a.volume_musica, dur, max(0, dur - 2)))
+        if a.ducking:
+            fc = voz + ";[voz]asplit=2[v1][sc];" + mus + ";[mus][sc]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=500[md];[v1][md]amix=inputs=2:duration=first:normalize=0[mix]"
+        else:
+            fc = voz + ";" + mus + ";[voz][mus]amix=inputs=2:duration=first:normalize=0[mix]"
+    tmp = None
+    if a.normalizar is not None:
+        # mede sobre o resultado das etapas anteriores
+        tmp = _tmp(suffix=".wav", prefix="sa_audio_")
+        if fc:
+            run([ffmpeg_bin(), "-y", "-v", "error"] + inputs + ["-filter_complex", fc, "-map", "[mix]", "-c:a", "pcm_s24le", tmp])
+        else:
+            run([ffmpeg_bin(), "-y", "-v", "error", "-i", a.entrada, "-vn"] + (["-af", pre] if pre else []) + ["-c:a", "pcm_s24le", tmp])
+        meas = loudnorm_medir(tmp, a.normalizar, a.true_peak)
+        lf = loudnorm_filtro(meas, a.normalizar, a.true_peak)
+        cmd = [ffmpeg_bin(), "-y", "-v", "error", "-i", tmp]
+        if mi.get("tipo") == "video":
+            cmd = [ffmpeg_bin(), "-y", "-v", "error", "-i", a.entrada, "-i", tmp, "-map", "0:v", "-map", "1:a", "-c:v", "copy"]
+            cmd += ["-af", lf, "-c:a", "aac" if dst.lower().endswith((".mp4", ".m4v")) else "pcm_s24le", "-b:a", "320k", dst]
+        else:
+            cmd += ["-af", lf, dst]
+        run(cmd)
+        os.remove(tmp)
+    else:
+        cmd = [ffmpeg_bin(), "-y", "-v", "error"] + inputs
+        if fc:
+            cmd += ["-filter_complex", fc, "-map", "[mix]"]
+            if mi.get("tipo") == "video":
+                cmd += ["-map", "0:v", "-c:v", "copy"]
+        elif pre:
+            cmd += ["-af", pre] + (["-c:v", "copy"] if mi.get("tipo") == "video" else [])
+        cmd += [dst]
+        run(cmd)
+    ok("Áudio processado: %s" % dst)
+    return 0
+
+
+# ---------------------------------------------------------------- legendas
+def modelos_whisper():
+    d = P(ASSETS, "modelos-whisper")
+    ordem = ["large-v3-turbo", "large-v3", "medium", "small", "base", "tiny"]
+    achados = []
+    if os.path.isdir(d):
+        for o in ordem:
+            for f in sorted(os.listdir(d)):
+                if f.startswith("ggml-" + o) and f.endswith(".bin"):
+                    achados.append(os.path.join(d, f))
+    return achados
+
+
+def whisper_backend():
+    pref = os.environ.get("SA_WHISPER", "auto")
+    cli = which("whisper-cli", "whisper-cpp")
+    mods = modelos_whisper()
+    if pref in ("auto", "cpp") and cli and mods:
+        return "whisper.cpp", os.path.basename(mods[0])
+    if pref in ("auto", "faster"):
+        try:
+            import faster_whisper  # noqa: F401
+            return "faster-whisper", os.environ.get("SA_WHISPER_MODELO", "small")
+        except Exception:
+            pass
+    if pref in ("auto", "openai") and which("whisper"):
+        return "openai-whisper", os.environ.get("SA_WHISPER_MODELO", "small")
+    if cli and not mods:
+        return None, "whisper.cpp instalado, mas sem modelo em 03_ASSETS/modelos-whisper"
+    return None, None
+
+
+def _srt_tc(s):
+    ms = int(round(s * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    sec, ms = divmod(ms, 1000)
+    return "%02d:%02d:%02d,%03d" % (h, m, sec, ms)
+
+
+def agrupar_palavras(palavras, max_chars=42, max_linhas=2, max_dur=6.0):
+    """palavras: [(inicio, fim, texto)] → cues [(inicio, fim, texto com quebra)]"""
+    cues, atual = [], []
+    limite = max_chars * max_linhas
+
+    def fecha():
+        if atual:
+            txt = re.sub(r"\s+", " ", "".join(w[2] for w in atual)).strip()
+            cues.append((atual[0][0], atual[-1][1], quebrar(txt, max_chars, max_linhas)))
+    for w in palavras:
+        txt = "".join(x[2] for x in atual + [w]).strip()
+        if atual and (len(txt) > limite or w[1] - atual[0][0] > max_dur):
+            fecha()
+            atual = []
+        atual.append(w)
+        if re.search(r"[.!?…]$", w[2].strip()) and len("".join(x[2] for x in atual).strip()) > max_chars * 0.5:
+            fecha()
+            atual = []
+    fecha()
+    return cues
+
+
+def quebrar(txt, max_chars, max_linhas):
+    if len(txt) <= max_chars or max_linhas == 1:
+        return txt
+    meio = len(txt) // 2
+    esp = [m.start() for m in re.finditer(" ", txt)]
+    if not esp:
+        return txt
+    corte = min(esp, key=lambda i: abs(i - meio))
+    return txt[:corte] + "\n" + txt[corte + 1:]
+
+
+def escrever_srt(cues, path):
+    with open(path, "w") as f:
+        for n, (i, e, t) in enumerate(cues, 1):
+            f.write("%d\n%s --> %s\n%s\n\n" % (n, _srt_tc(i), _srt_tc(max(e, i + 0.3)), t))
+
+
+def transcrever(video, srt_out, idioma, vertical):
+    backend, modelo = whisper_backend()
+    if not backend:
+        raise SAError("Nenhum Whisper disponível (%s). Rode o instalador." % (modelo or "instale whisper-cpp + modelo"))
+    max_chars, max_linhas = (26, 2) if vertical else (42, 2)
+    wav = _tmp(suffix=".wav", prefix="sa_whisper_")
+    run([ffmpeg_bin(), "-y", "-v", "error", "-i", video, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav])
+    try:
+        info("Transcrevendo com %s (%s)…" % (backend, modelo))
+        if backend == "whisper.cpp":
+            mods = modelos_whisper()
+            base = os.path.splitext(srt_out)[0]
+            run([which("whisper-cli", "whisper-cpp"), "-m", mods[0], "-l", idioma, "-f", wav,
+                 "-oj", "-ojf", "-of", base, "-np"])
+            j = json.load(open(base + ".json"))
+            palavras = []
+            for seg in j.get("transcription", []):
+                for tok in seg.get("tokens", []):
+                    tx = tok.get("text", "")
+                    if tx.startswith("[_") or not tx.strip():
+                        continue
+                    o = tok.get("offsets", {})
+                    i, e = o.get("from", 0) / 1000.0, o.get("to", 0) / 1000.0
+                    if tx.startswith(" ") or not palavras:
+                        palavras.append([i, e, " " + tx.strip()])
+                    else:
+                        palavras[-1][1] = e
+                        palavras[-1][2] += tx
+            os.remove(base + ".json")
+            cues = agrupar_palavras([tuple(p) for p in palavras], max_chars, max_linhas)
+        elif backend == "faster-whisper":
+            from faster_whisper import WhisperModel
+            import numpy as np
+            # decodifica com FFmpeg (evita depender da versão do PyAV)
+            raw = subprocess.run([ffmpeg_bin(), "-v", "error", "-i", wav, "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
+                                 stdout=subprocess.PIPE, check=True).stdout
+            amostras = np.frombuffer(raw, dtype=np.float32)
+            m = WhisperModel(modelo, device="auto", compute_type="int8")
+            segs, _ = m.transcribe(amostras, language=idioma, word_timestamps=True, vad_filter=True)
+            palavras = []
+            for s in segs:
+                for w in (s.words or []):
+                    palavras.append((w.start, w.end, w.word))
+            cues = agrupar_palavras(palavras, max_chars, max_linhas)
+        else:
+            outd = tempfile.mkdtemp()
+            run(["whisper", wav, "--language", idioma, "--model", modelo, "--output_format", "srt",
+                 "--output_dir", outd, "--word_timestamps", "True", "--max_line_width", str(max_chars),
+                 "--max_line_count", str(max_linhas)])
+            shutil.copy(os.path.join(outd, os.path.splitext(os.path.basename(wav))[0] + ".srt"), srt_out)
+            return srt_out
+        escrever_srt(cues, srt_out)
+    finally:
+        if os.path.exists(wav):
+            os.remove(wav)
+    return srt_out
+
+
+def estilo_legenda(vertical, W=None, H=None):
+    if vertical:
+        return ("FontName=Arial,Fontsize=13,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+                "BorderStyle=1,Outline=1.6,Shadow=0,Alignment=2,MarginV=70")
+    return ("FontName=Arial,Fontsize=16,Bold=0,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+            "BackColour=&H80000000,BorderStyle=1,Outline=1.2,Shadow=0.6,Alignment=2,MarginV=22")
+
+
+def filtro_legenda(srt, vertical):
+    return "subtitles=filename=%s:charenc=UTF-8:force_style='%s'" % (esc_opt(srt), estilo_legenda(vertical))
+
+
+def cmd_legendar(a):
+    entrada = a.entrada
+    pd = None
+    if not os.path.isfile(entrada):
+        pd = proj_dir(entrada)
+        cand = sorted([f for f in os.listdir(os.path.join(pd, "edicao")) if f.startswith("montagem_master")])
+        if not cand:
+            raise SAError("Projeto sem montagem_master. Rode sa montar.")
+        entrada = os.path.join(pd, "edicao", cand[-1])
+    mi = media_info(entrada)
+    vertical = mi.get("orientacao") == "vertical" if a.estilo == "auto" else a.estilo == "vertical"
+    stem = os.path.splitext(os.path.basename(entrada))[0]
+    if a.srt:
+        srt = a.srt
+    else:
+        destd = os.path.join(pd, "legendas") if pd else P(LEGENDAS)
+        os.makedirs(destd, exist_ok=True)
+        srt = nao_sobrescrever(os.path.join(destd, "%s_%s%s.srt" % (stem, a.idioma, "_vertical" if vertical else "")))
+        transcrever(entrada, srt, a.idioma, vertical)
+        n = open(srt).read().count(" --> ")
+        ok("Legenda: %s (%d blocos)" % (srt, n))
+        if pd:
+            cp = nao_sobrescrever(P(LEGENDAS, "%s_%s" % (proj_nome(pd), os.path.basename(srt))))
+            shutil.copy2(srt, cp)
+            info("Cópia em %s" % cp)
+        info("Revise o texto (nomes próprios, pontuação) antes de queimar a legenda.")
+    if a.queimar:
+        proibido_escrever(a.queimar)
+        dst = nao_sobrescrever(a.queimar)
+        ext = os.path.splitext(dst)[1].lower()
+        enc = (args_master() + ["-c:a", "copy"]) if ext == ".mov" else \
+            ["-c:v", "libx264", "-crf", "16", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k"]
+        run([ffmpeg_bin(), "-y", "-v", "error", "-i", entrada, "-vf", filtro_legenda(srt, vertical)] + enc + [dst])
+        ok("Legenda queimada: %s" % dst)
+    return 0
+
+
+# ---------------------------------------------------------------- remotion
+def renderizar_remotion(comp, props, saida, W, H, F, duracao, alfa=False):
+    rd = P("remotion")
+    if not os.path.isdir(os.path.join(rd, "node_modules", "remotion")):
+        raise SAError("Projeto Remotion sem dependências. Rode: cd %s && npm install" % rd)
+    frames = max(1, int(round(duracao * F)))
+    props = dict(props or {})
+    # fps/duração vão nas props (calculateMetadata no Root.tsx); largura/altura via CLI
+    props.update({"fps": F, "duracaoEmFrames": frames})
+    fd, pf = tempfile.mkstemp(suffix=".json", prefix="sa_props_")
+    with os.fdopen(fd, "w") as f:
+        json.dump(props, f)
+    cmd = ["npx", "remotion", "render", "src/index.ts", comp, saida, "--props", pf,
+           "--width", str(W), "--height", str(H), "--log", "error"]
+    if alfa:
+        cmd += ["--codec", "prores", "--prores-profile", "4444", "--pixel-format", "yuva444p10le", "--image-format", "png"]
+    else:
+        cmd += ["--codec", "h264", "--crf", "16"]
+    exe = os.environ.get("SA_REMOTION_BROWSER")
+    if exe:
+        cmd += ["--browser-executable", exe]
+    run(cmd, cwd=rd)
+    os.remove(pf)
+    return saida
+
+
+def cmd_remotion(a):
+    proibido_escrever(a.saida)
+    props = json.loads(a.props) if a.props else {}
+    dst = nao_sobrescrever(a.saida)
+    renderizar_remotion(a.composicao, props, os.path.abspath(dst), a.largura, a.altura, a.fps, a.duracao, a.alfa)
+    ok("Remotion: %s" % dst)
+    return 0
+
+
+# ---------------------------------------------------------------- render
+PERFIS = {
+    "master":  {"pasta": "MASTERS", "w": 3840, "h": 2160, "ext": ".mov", "video": "prores", "lufs": None, "dur_max": None},
+    "4k":      {"pasta": "4K", "w": 3840, "h": 2160, "ext": ".mp4", "video": "hevc", "lufs": -14, "dur_max": None},
+    "youtube": {"pasta": "YOUTUBE", "w": 3840, "h": 2160, "ext": ".mp4", "video": "h264", "lufs": -14, "dur_max": None, "bitrate": "45M"},
+    "reels":   {"pasta": "REELS", "w": 1080, "h": 1920, "ext": ".mp4", "video": "h264", "lufs": -14, "dur_max": 180, "bitrate": "12M", "fps_max": 60},
+    "tiktok":  {"pasta": "TIKTOK", "w": 1080, "h": 1920, "ext": ".mp4", "video": "h264", "lufs": -14, "dur_max": 600, "bitrate": "12M", "fps_max": 60},
+    "shorts":  {"pasta": "YOUTUBE", "w": 1080, "h": 1920, "ext": ".mp4", "video": "h264", "lufs": -14, "dur_max": 180, "bitrate": "12M", "fps_max": 60, "sufixo": "shorts"},
+}
+
+
+def args_video(perfil, hw):
+    p = PERFIS[perfil]
+    if p["video"] == "prores":
+        return args_master()
+    if p["video"] == "hevc":
+        if hw and "hevc_videotoolbox" in encoders():
+            return ["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-pix_fmt", "p010le", "-b:v", "50M", "-tag:v", "hvc1"]
+        return ["-c:v", "libx265", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1",
+                "-x265-params", "log-level=error"]
+    if hw and "h264_videotoolbox" in encoders():
+        return ["-c:v", "h264_videotoolbox", "-profile:v", "high", "-pix_fmt", "yuv420p", "-b:v", p.get("bitrate", "20M")]
+    return ["-c:v", "libx264", "-preset", "slow", "-crf", "17" if p["w"] > 2000 else "19", "-profile:v", "high",
+            "-pix_fmt", "yuv420p", "-maxrate", p.get("bitrate", "20M"), "-bufsize", "2" + p.get("bitrate", "20M")[:-1] + "M"]
+
+
+def cmd_render(a):
+    entrada = a.entrada
+    pd = None
+    if not os.path.isfile(entrada):
+        pd = proj_dir(entrada)
+        cand = sorted([f for f in os.listdir(os.path.join(pd, "edicao")) if f.startswith("montagem_master")],
+                      key=lambda f: os.path.getmtime(os.path.join(pd, "edicao", f)))
+        if not cand:
+            raise SAError("Projeto sem montagem_master. Rode sa montar (após aprovação).")
+        entrada = os.path.join(pd, "edicao", cand[-1])
+    elif a.projeto:
+        pd = proj_dir(a.projeto)
+    nome = a.nome or (proj_nome(pd) if pd else os.path.splitext(os.path.basename(entrada))[0])
+    mi = media_info(entrada)
+    if "erro" in mi or not mi.get("largura"):
+        raise SAError("Arquivo de entrada ilegível ou sem vídeo: %s (%s)" % (entrada, mi.get("erro", "sem stream de vídeo")))
+    perfis = [x.strip() for x in a.perfis.split(",") if x.strip()]
+    for x in perfis:
+        if x not in PERFIS:
+            raise SAError("Perfil desconhecido: %s (use %s)" % (x, ", ".join(PERFIS)))
+    data = datetime.datetime.now().strftime("%Y%m%d")
+    relatorio = []
+    medicoes = {}
+    falhas = 0
+    for perfil in perfis:
+        p = dict(PERFIS[perfil])
+        if perfil in ("master", "4k") and mi["altura"] > mi["largura"]:
+            p["w"], p["h"] = p["h"], p["w"]  # master/4K seguem a orientação do material (vertical → 2160x3840)
+        W, H = p["w"], p["h"]
+        dst_dir = P(EXPORTS, p["pasta"])
+        os.makedirs(dst_dir, exist_ok=True)
+        dst = nao_sobrescrever(os.path.join(dst_dir, "%s_%s_%s%s" % (nome, p.get("sufixo", perfil), data, p["ext"])))
+        vf = []
+        cf = filtro_cor_entrada(mi)
+        if cf:
+            vf.append(cf)
+        src_vertical = mi["altura"] > mi["largura"]
+        alvo_vertical = H > W
+        legenda = a.legenda_vertical if alvo_vertical else a.legenda
+        modo = a.reenquadrar
+        if src_vertical == alvo_vertical:
+            vf.append("scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos,crop=%d:%d" % (W, H, W, H))
+        else:
+            if modo == "conter":
+                vf.append(filtro_enquadrar(W, H, "conter"))
+            else:
+                vf.append("scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos,crop=%d:%d:(iw-%d)*%s:(ih-%d)*%s"
+                          % (W, H, W, H, W, a.foco, H, a.foco))
+        if p.get("fps_max") and (mi.get("fps") or 0) > p["fps_max"]:
+            vf.append("fps=%d" % p["fps_max"])
+        vf.append("setsar=1")
+        if legenda:
+            vf.append(filtro_legenda(legenda, alvo_vertical))
+        if mi.get("duracao") and p.get("dur_max") and mi["duracao"] > p["dur_max"]:
+            aviso("%s: duração %s excede o limite de %ss do perfil %s; será cortado." % (nome, fmt_tc(mi["duracao"]), p["dur_max"], perfil))
+        af = None
+        if p["lufs"] is not None and mi.get("tem_audio"):
+            if p["lufs"] not in medicoes:
+                medicoes[p["lufs"]] = loudnorm_medir(entrada, p["lufs"], -1.0)
+            af = loudnorm_filtro(medicoes[p["lufs"]], p["lufs"], -1.0)
+        hw = usar_hw()
+        for tentativa in (1, 2):
+            cmd = [ffmpeg_bin(), "-y", "-hide_banner", "-v", "error", "-i", entrada, "-map", "0:v:0", "-map", "0:a:0?",
+                   "-vf", ",".join(vf)]
+            if p.get("dur_max") and mi.get("duracao", 0) > p["dur_max"]:
+                cmd += ["-t", str(p["dur_max"])]
+            cmd += args_video(perfil, hw)
+            if p["video"] == "prores":
+                cmd += ["-c:a", "pcm_s24le"]
+            else:
+                cmd += (["-af", af] if af else []) + ["-c:a", "aac", "-b:a", "320k" if perfil in ("4k", "youtube") else "256k",
+                                                       "-ar", "48000", "-movflags", "+faststart"]
+            cmd += TAG_709 + ["-metadata", "comment=Studio Audiovisual · %s" % perfil, dst]
+            info("Renderizando %s → %s" % (perfil, os.path.relpath(dst, STUDIO)))
+            try:
+                run(cmd)
+                break
+            except SAError:
+                if tentativa == 1 and hw:
+                    aviso("Encoder de hardware falhou em %s; repetindo em software." % perfil)
+                    hw = False
+                    continue
+                raise
+        ok("Exportado: %s" % dst)
+        if not a.sem_validar:
+            r = validar_arquivo(dst, perfil)
+            relatorio.append(r)
+            if r["status"] == "FALHA":
+                falhas += 1
+        else:
+            relatorio.append({"arquivo": dst, "perfil": perfil, "status": "nao_validado"})
+    destrel = os.path.join(pd, "render") if pd else P("logs")
+    os.makedirs(destrel, exist_ok=True)
+    rp = os.path.join(destrel, "render_%s.json" % carimbo())
+    with open(rp, "w") as f:
+        json.dump({"entrada": entrada, "gerado_em": agora(), "resultados": relatorio}, f, indent=2, ensure_ascii=False)
+    ok("Relatório de render: %s" % rp)
+    info("Nada foi publicado. Os arquivos estão em %s." % P(EXPORTS))
+    return 1 if falhas else 0
+
+
+# ---------------------------------------------------------------- validar (QC)
+def faststart(path):
+    try:
+        with open(path, "rb") as f:
+            while True:
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    return None
+                size = int.from_bytes(hdr[:4], "big")
+                typ = hdr[4:8].decode("latin-1")
+                if typ == "moov":
+                    return True
+                if typ == "mdat":
+                    return False
+                if size == 1:
+                    size = int.from_bytes(f.read(8), "big")
+                    f.seek(size - 16, 1)
+                elif size == 0:
+                    return None
+                else:
+                    f.seek(size - 8, 1)
+    except OSError:
+        return None
+
+
+def validar_arquivo(path, perfil=None, qc_dir=None):
+    checks = []
+
+    def add(nome, status, detalhe):
+        checks.append({"check": nome, "status": status, "detalhe": detalhe})
+
+    mi = media_info(path)
+    p = dict(PERFIS[perfil]) if perfil in PERFIS else None
+    if p and perfil in ("master", "4k") and mi.get("altura", 0) > mi.get("largura", 0):
+        p["w"], p["h"] = p["h"], p["w"]
+    if "erro" in mi:
+        add("leitura", "FALHA", mi["erro"])
+    else:
+        add("leitura", "OK", "%s %sx%s %.3fs" % (mi.get("vcodec"), mi.get("largura"), mi.get("altura"), mi.get("duracao", 0)))
+    if p and "erro" not in mi:
+        add("resolução", "OK" if (mi["largura"], mi["altura"]) == (p["w"], p["h"]) else "FALHA",
+            "%sx%s (esperado %dx%d)" % (mi["largura"], mi["altura"], p["w"], p["h"]))
+        exp = {"prores": "prores", "hevc": "hevc", "h264": "h264"}[p["video"]]
+        add("codec de vídeo", "OK" if mi.get("vcodec") == exp else "FALHA", "%s (esperado %s)" % (mi.get("vcodec"), exp))
+        if p["video"] == "h264":
+            add("pixel format", "OK" if mi.get("pix_fmt") == "yuv420p" else "FALHA", str(mi.get("pix_fmt")))
+        if p["video"] != "prores":
+            fs = faststart(path)
+            add("faststart (moov no início)", "OK" if fs else "AVISO", str(fs))
+        if p.get("fps_max"):
+            add("fps", "OK" if (mi.get("fps") or 0) <= p["fps_max"] + 0.01 else "FALHA", str(mi.get("fps")))
+        if p.get("dur_max"):
+            add("duração máxima", "OK" if mi.get("duracao", 0) <= p["dur_max"] + 0.05 else "FALHA",
+                "%.2fs (máx %ss)" % (mi.get("duracao", 0), p["dur_max"]))
+    if mi.get("tipo") == "video" and "erro" not in mi:
+        add("cor Rec.709", "OK" if mi.get("color_primaries") in ("bt709", None) and not mi.get("hdr") else "AVISO",
+            "%s/%s" % (mi.get("color_primaries"), mi.get("color_transfer")))
+        add("áudio presente", "OK" if mi.get("tem_audio") else "AVISO", "%s %sHz %sch" % (mi.get("acodec"), mi.get("taxa_hz"), mi.get("canais")))
+        if mi.get("tem_audio"):
+            add("taxa de amostragem", "OK" if mi.get("taxa_hz") == 48000 else "AVISO", str(mi.get("taxa_hz")))
+        # passada única: decodificação completa + preto + silêncio + loudness
+        r = run([ffmpeg_bin(), "-hide_banner", "-nostats", "-i", path, "-map", "0:v:0", "-map", "0:a:0?",
+                 "-vf", "blackdetect=d=1.0:pix_th=0.10", "-af", "silencedetect=n=-50dB:d=2,ebur128=peak=true",
+                 "-f", "null", "-"], capture=True, check=False)
+        err = r.stderr
+        erros = [l for l in err.splitlines() if re.search(r"error|corrupt|invalid|non-monoton", l, re.I)
+                 and "ebur128" not in l]
+        add("decodificação completa", "OK" if r.returncode == 0 and not erros else "FALHA",
+            "sem erros" if not erros else erros[0][:160])
+        pretos = re.findall(r"black_start:([\d.]+) black_end:([\d.]+) black_duration:([\d.]+)", err)
+        dur = mi.get("duracao", 0)
+        pretos_meio = [b for b in pretos if float(b[0]) > 0.6 and float(b[1]) < dur - 0.9]
+        add("quadros pretos > 1s", "OK" if not pretos_meio else "AVISO",
+            "nenhum" if not pretos_meio else "; ".join("%s–%s" % (fmt_tc(float(b[0])), fmt_tc(float(b[1]))) for b in pretos_meio[:5]))
+        sil = re.findall(r"silence_start: ([\d.]+)", err)
+        if mi.get("tem_audio"):
+            add("silêncio > 2s", "OK" if not sil else "AVISO", "nenhum" if not sil else "%d trecho(s), 1º em %s" % (len(sil), fmt_tc(float(sil[0]))))
+            mI = re.findall(r"I:\s+(-?[\d.]+|-inf) LUFS", err)
+            mTP = re.findall(r"Peak:\s+(-?[\d.]+|-inf) dBFS", err)
+            I = float(mI[-1]) if mI and mI[-1] != "-inf" else None
+            TP = float(mTP[-1]) if mTP and mTP[-1] != "-inf" else None
+            if p and p["lufs"] is not None and I is not None:
+                dif = abs(I - p["lufs"])
+                add("loudness integrado", "OK" if dif <= 1.0 else ("AVISO" if dif <= 2.0 else "FALHA"),
+                    "%.1f LUFS (alvo %d)" % (I, p["lufs"]))
+            else:
+                add("loudness integrado", "OK" if I is None or -24 <= I <= -9 else "AVISO", "%s LUFS" % I)
+            if TP is not None:
+                add("true peak", "OK" if TP <= -0.9 else ("AVISO" if TP <= 0 else "FALHA"), "%.1f dBTP" % TP)
+    status = "FALHA" if any(c["status"] == "FALHA" for c in checks) else \
+        ("AVISO" if any(c["status"] == "AVISO" for c in checks) else "OK")
+    res = {"arquivo": path, "perfil": perfil, "status": status, "validado_em": agora(), "checks": checks}
+    print("\nQC %s [%s] → %s" % (os.path.basename(path), perfil or "genérico", status))
+    for c in checks:
+        print("   %-6s %-28s %s" % (c["status"], c["check"], c["detalhe"]))
+    qd = qc_dir or P("logs", "qc")
+    os.makedirs(qd, exist_ok=True)
+    with open(os.path.join(qd, os.path.splitext(os.path.basename(path))[0] + "_qc.json"), "w") as f:
+        json.dump(res, f, indent=2, ensure_ascii=False)
+    return res
+
+
+def cmd_validar(a):
+    qd = os.path.join(proj_dir(a.projeto), "qc") if a.projeto else None
+    falha = False
+    for f in a.arquivos:
+        perfil = a.perfil
+        if not perfil:
+            for k, v in PERFIS.items():
+                if ("_%s_" % v.get("sufixo", k)) in os.path.basename(f):
+                    perfil = k
+        r = validar_arquivo(f, perfil, qd)
+        falha = falha or r["status"] == "FALHA"
+    return 1 if falha else 0
+
+
+# ---------------------------------------------------------------- status
+def cmd_status(a):
+    base = P(PROJETOS)
+    projs = sorted(d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d))) if os.path.isdir(base) else []
+    if not projs:
+        info("Nenhum projeto ainda. Coloque mídias em %s e rode: sa ingerir <nome>" % P(ENTRADA))
+    for d in projs:
+        pd = os.path.join(base, d)
+        n = len(listar_midia(os.path.join(pd, "originais")))
+        etapas = [("analisado", os.path.exists(os.path.join(pd, "analise", "midia.json"))),
+                  ("roteiro", os.path.exists(os.path.join(pd, "roteiro.md"))),
+                  ("edl", os.path.exists(os.path.join(pd, "edl.json"))),
+                  ("storyboard", os.path.exists(os.path.join(pd, "storyboard", "storyboard.md"))),
+                  ("aprovado", os.path.exists(os.path.join(pd, "aprovacao.json"))),
+                  ("montado", any(f.startswith("montagem_master") for f in os.listdir(os.path.join(pd, "edicao"))) if os.path.isdir(os.path.join(pd, "edicao")) else False),
+                  ("renderizado", bool(os.listdir(os.path.join(pd, "render"))) if os.path.isdir(os.path.join(pd, "render")) else False)]
+        print("%-28s %3d mídias  %s" % (d, n, "  ".join(("✔" if v else "·") + k for k, v in etapas)))
+    ent = listar_midia(P(ENTRADA)) if os.path.isdir(P(ENTRADA)) else []
+    if ent:
+        info("%d arquivo(s) aguardando em 01_ENTRADA" % len(ent))
+    return 0
+
+
+# ---------------------------------------------------------------- autoteste
+def cmd_autoteste(a):
+    """Pipeline completo com mídia sintética num estúdio temporário (não toca no seu estúdio)."""
+    global STUDIO
+    real = STUDIO
+    tmp = a.dir or tempfile.mkdtemp(prefix="sa_autoteste_")
+    STUDIO = tmp
+    os.environ["STUDIO_HOME"] = tmp
+    for d in [ENTRADA, PROJETOS, ASSETS + "/musicas", LEGENDAS, "logs"] + [EXPORTS + "/" + x for x in EXPORT_DIRS]:
+        os.makedirs(P(d), exist_ok=True)
+    if os.path.isdir(os.path.join(real, ASSETS, "modelos-whisper")):
+        os.symlink(os.path.join(real, ASSETS, "modelos-whisper"), P(ASSETS, "modelos-whisper"))
+    if os.path.isdir(os.path.join(real, "remotion")):
+        os.symlink(os.path.join(real, "remotion"), P("remotion"))
+    ff = ffmpeg_bin()
+    resultados = []
+
+    def etapa(nome, fn):
+        info("── %s" % nome)
+        try:
+            rc = fn()
+            resultados.append((nome, "OK" if not rc else "FALHA rc=%s" % rc))
+        except Exception as e:  # noqa
+            resultados.append((nome, "FALHA: %s" % str(e).splitlines()[0][:200]))
+            aviso(str(e))
+
+    W4, H4 = 3840, 2160
+    info("Gerando mídia sintética em %s" % tmp)
+    run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=30:duration=4" % (W4, H4),
+         "-f", "lavfi", "-i", "sine=frequency=330:duration=4", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+         "-c:a", "aac", "-shortest", P(ENTRADA, "camera_A_4k.mp4")])
+    run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "mandelbrot=size=1080x1920:rate=30", "-t", "3",
+         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", P(ENTRADA, "celular_vertical.mov")])
+    if tem_imagemagick():
+        im("-size", "4032x3024", "plasma:", "-orient", "RightTop", P(ENTRADA, "foto_paisagem.jpg"))
+    else:
+        run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "cellauto=s=4032x3024", "-frames:v", "1", P(ENTRADA, "foto_paisagem.jpg")])
+    fala = P(ENTRADA, "fala.wav")
+    texto = "Bem-vindos ao estúdio audiovisual. Este é um teste automático de legendas."
+    if IS_MAC and which("say"):
+        run(["say", "-v", "Luciana", "-o", fala + ".aiff", texto], check=False)
+        if os.path.exists(fala + ".aiff"):
+            run([ff, "-y", "-v", "error", "-i", fala + ".aiff", "-ar", "48000", fala])
+            os.remove(fala + ".aiff")
+    elif which("espeak-ng"):
+        run(["espeak-ng", "-v", "pt-br", "-s", "150", "-w", fala, texto], check=False)
+    if os.path.exists(fala):
+        run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "smptehdbars=size=%dx%d:rate=30" % (W4, H4), "-i", fala,
+             "-shortest", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+             P(ENTRADA, "entrevista.mp4")])
+        os.remove(fala)
+    run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=30", "-f", "lavfi",
+         "-i", "sine=frequency=277:duration=30", "-filter_complex", "amix=inputs=2,volume=0.5", P(ASSETS, "musicas", "trilha_teste.wav")])
+    with open(P(ASSETS, "LICENCAS.csv"), "w") as f:
+        f.write("arquivo,tipo,origem,licenca,comprovante,uso_comercial,observacoes\n")
+        f.write("musicas/trilha_teste.wav,musica,gerado pelo autoteste,CC0 (sintético),n/a,sim,teste\n")
+        f.write("musicas/sem_licenca.wav,musica,desconhecida,,,,\n")
+    shutil.copy(P(ASSETS, "musicas", "trilha_teste.wav"), P(ASSETS, "musicas", "sem_licenca.wav"))
+
+    NS = argparse.Namespace
+    proj = "autoteste"
+    etapa("verificar", lambda: cmd_verificar(NS(json=False, curto=True)))
+    etapa("ingerir", lambda: cmd_ingerir(NS(projeto=proj, fontes=None)))
+    pd = P(PROJETOS, proj)
+
+    def chk_originais():
+        for f in listar_midia(os.path.join(pd, "originais")):
+            if os.access(f, os.W_OK) and os.geteuid() != 0:
+                raise SAError("original gravável: %s" % f)
+            if os.stat(f).st_mode & 0o222:
+                raise SAError("original sem chmod somente-leitura: %s" % f)
+        if len(listar_midia(P(ENTRADA))) == 0:
+            raise SAError("01_ENTRADA foi esvaziada!")
+    etapa("originais preservados e somente-leitura", chk_originais)
+    etapa("analisar", lambda: cmd_analisar(NS(projeto=proj, loudness=True)))
+    etapa("proxy", lambda: cmd_proxy(NS(projeto=proj, largura=960, refazer=False)))
+    etapa("cenas", lambda: cmd_cenas(NS(projeto=proj, ffmpeg=False, limiar=0.35)))
+    tem_entrevista = os.path.exists(os.path.join(pd, "originais", "entrevista.mp4"))
+    clipes = [
+        {"fonte": "originais/camera_A_4k.mp4", "entrada": 0.5, "saida": 3.5, "nota": "abertura"},
+        {"fonte": "originais/celular_vertical.mov", "entrada": 0, "saida": 2.5, "enquadramento": "conter", "transicao": {"tipo": "slideleft", "duracao": 0.5}},
+        {"fonte": "originais/foto_paisagem.jpg", "duracao": 3, "kenburns": "zoom_in", "transicao": {"tipo": "fade", "duracao": 0.6}},
+        {"fonte": "originais/camera_A_4k.mp4", "entrada": 1.0, "saida": 2.0, "velocidade": 0.5, "transicao": "corte", "nota": "câmera lenta"},
+    ]
+    if tem_entrevista:
+        clipes.append({"fonte": "originais/entrevista.mp4", "transicao": "fadeblack"})
+    edl = {"projeto": proj, "resolucao": [W4, H4], "fps": 30, "enquadramento": "cobrir",
+           "transicao_padrao": {"tipo": "fade", "duracao": 0.5}, "clipes": clipes,
+           "titulos": [{"texto": "Studio Audiovisual", "inicio": 0.3, "fim": 2.8, "estilo": "centro"},
+                       {"texto": "Teste automático · %s" % datetime.date.today().isoformat(), "inicio": 3.4, "fim": 6.0, "estilo": "terco_inferior"}],
+           "cor": {"eq": {"contraste": 1.04, "saturacao": 1.08}},
+           "audio": {"musica": "03_ASSETS/musicas/trilha_teste.wav", "volume_musica": 0.25, "ducking": True}}
+    if a.remotion and os.path.isdir(P("remotion", "node_modules", "remotion")):
+        edl["titulos"].append({"remotion": "TituloAnimado", "inicio": 6.5, "fim": 9.0,
+                               "props": {"titulo": "Motion Design", "subtitulo": "via Remotion"}})
+    with open(os.path.join(pd, "edl.json"), "w") as f:
+        json.dump(edl, f, indent=2, ensure_ascii=False)
+    with open(os.path.join(pd, "roteiro.md"), "w") as f:
+        f.write("# Roteiro de teste\n\nAbertura com câmera A, inserto vertical, foto com Ken Burns e entrevista.\n")
+    etapa("storyboard", lambda: cmd_storyboard(NS(projeto=proj)))
+
+    def bloqueio_aprovacao():
+        try:
+            cmd_montar(NS(projeto=proj, previa=False, edl=None))
+        except SAError as e:
+            if "aprova" in str(e):
+                return 0
+            raise SAError("erro inesperado: %s" % str(e).splitlines()[0])
+        raise SAError("montagem final rodou sem aprovação!")
+    etapa("bloqueio sem aprovação", bloqueio_aprovacao)
+
+    def bloqueio_licenca():
+        edl2 = json.loads(json.dumps(edl))
+        edl2["audio"]["musica"] = "03_ASSETS/musicas/sem_licenca.wav"
+        p2 = os.path.join(pd, "edicao", "tmp", "edl_sem_licenca.json")
+        json.dump(edl2, open(p2, "w"))
+        try:
+            cmd_montar(NS(projeto=proj, previa=True, edl=p2))
+        except SAError as e:
+            if "licença" in str(e):
+                return 0
+            raise SAError("erro inesperado: %s" % str(e).splitlines()[0])
+        raise SAError("asset sem licença foi aceito!")
+    etapa("bloqueio de asset sem licença", bloqueio_licenca)
+    etapa("montar --previa", lambda: cmd_montar(NS(projeto=proj, previa=True, edl=None)))
+    etapa("aprovar", lambda: cmd_aprovar(NS(projeto=proj, obs="autoteste")))
+    etapa("montar (master ProRes 4K)", lambda: cmd_montar(NS(projeto=proj, previa=False, edl=None)))
+    master = os.path.join(pd, "edicao", "montagem_master.mov")
+    if tem_entrevista and whisper_backend()[0]:
+        etapa("legendar (Whisper)", lambda: cmd_legendar(NS(entrada=proj, idioma="pt", srt=None, queimar=None, estilo="horizontal")))
+        etapa("legendar vertical", lambda: cmd_legendar(NS(entrada=proj, idioma="pt", srt=None, queimar=None, estilo="vertical")))
+    else:
+        resultados.append(("legendar (Whisper)", "PULADO: %s" % ("sem fala sintética" if not tem_entrevista else "Whisper indisponível")))
+    srts = sorted(f for f in os.listdir(os.path.join(pd, "legendas")) if f.endswith(".srt")) if os.path.isdir(os.path.join(pd, "legendas")) else []
+    leg_h = next((os.path.join(pd, "legendas", f) for f in srts if "vertical" not in f), None)
+    leg_v = next((os.path.join(pd, "legendas", f) for f in srts if "vertical" in f), None)
+    etapa("título avulso", lambda: cmd_titulo(NS(entrada=os.path.join(pd, "proxies", "camera_A_4k_proxy.mp4"),
+                                                 saida=os.path.join(pd, "edicao", "teste_titulo.mp4"), texto="Lower third",
+                                                 inicio=0.2, fim=3, estilo="terco_inferior", cor="white", tamanho=None, fonte=None)))
+    etapa("áudio (limpeza+voz+loudnorm)", lambda: cmd_audio(NS(entrada=os.path.join(pd, "proxies", "camera_A_4k_proxy.mp4"),
+                                                                saida=os.path.join(pd, "edicao", "teste_audio.mp4"), limpar=True, voz=True,
+                                                                normalizar=-16.0, true_peak=-1.5, musica=None, volume_musica=0.25, ducking=True)))
+    etapa("render todos os perfis + QC", lambda: cmd_render(NS(entrada=proj, projeto=None, nome="autoteste",
+                                                                perfis="master,4k,youtube,reels,tiktok,shorts",
+                                                                reenquadrar="cortar", foco=0.5, legenda=leg_h,
+                                                                legenda_vertical=leg_v, sem_validar=False)))
+
+    print("\n================ RESULTADO DO AUTOTESTE ================")
+    falhou = False
+    for n, r in resultados:
+        print("  %-42s %s" % (n, r))
+        falhou = falhou or r.startswith("FALHA")
+    print("Estúdio temporário: %s" % tmp)
+    STUDIO = real
+    return 1 if falhou else 0
+
+
+# ---------------------------------------------------------------- CLI
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="sa", description="Studio Audiovisual — CLI")
+    sp = ap.add_subparsers(dest="cmd")
+
+    s = sp.add_parser("verificar", help="checa dependências")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--curto", action="store_true")
+    s.set_defaults(fn=cmd_verificar)
+
+    s = sp.add_parser("ingerir", help="copia mídia para um projeto (originais somente-leitura)")
+    s.add_argument("projeto")
+    s.add_argument("fontes", nargs="*", help="arquivos/pastas (padrão: 01_ENTRADA)")
+    s.set_defaults(fn=cmd_ingerir)
+
+    s = sp.add_parser("analisar", help="relatório técnico + folhas de contato")
+    s.add_argument("projeto")
+    s.add_argument("--loudness", action="store_true", help="mede loudness dos vídeos (mais lento)")
+    s.set_defaults(fn=cmd_analisar)
+
+    s = sp.add_parser("proxy", help="gera proxies")
+    s.add_argument("projeto")
+    s.add_argument("--largura", type=int, default=960)
+    s.add_argument("--refazer", action="store_true")
+    s.set_defaults(fn=cmd_proxy)
+
+    s = sp.add_parser("cenas", help="detecta cenas")
+    s.add_argument("projeto")
+    s.add_argument("--ffmpeg", action="store_true", help="força o detector do FFmpeg")
+    s.add_argument("--limiar", type=float, default=0.35)
+    s.set_defaults(fn=cmd_cenas)
+
+    s = sp.add_parser("storyboard", help="storyboard a partir do edl.json")
+    s.add_argument("projeto")
+    s.set_defaults(fn=cmd_storyboard)
+
+    s = sp.add_parser("aprovar", help="registra aprovação (somente após o usuário aprovar explicitamente)")
+    s.add_argument("projeto")
+    s.add_argument("--obs", default="")
+    s.set_defaults(fn=cmd_aprovar)
+
+    s = sp.add_parser("montar", help="monta o vídeo a partir do EDL")
+    s.add_argument("projeto")
+    s.add_argument("--previa", action="store_true", help="prévia em baixa resolução (não exige aprovação)")
+    s.add_argument("--edl", help="EDL alternativo")
+    s.set_defaults(fn=cmd_montar)
+
+    s = sp.add_parser("titulo", help="adiciona título a um vídeo")
+    s.add_argument("entrada")
+    s.add_argument("saida")
+    s.add_argument("--texto", required=True)
+    s.add_argument("--inicio", type=float, default=0.0)
+    s.add_argument("--fim", type=float, default=4.0)
+    s.add_argument("--estilo", default="centro", choices=["centro", "inferior", "superior", "terco_inferior"])
+    s.add_argument("--cor", default="white")
+    s.add_argument("--tamanho", type=int)
+    s.add_argument("--fonte", help="arquivo de fonte em 03_ASSETS/fontes (com licença registrada)")
+    s.set_defaults(fn=cmd_titulo)
+
+    s = sp.add_parser("audio", help="processa áudio")
+    s.add_argument("entrada")
+    s.add_argument("saida")
+    s.add_argument("--limpar", action="store_true", help="passa-altas + redução de ruído")
+    s.add_argument("--voz", action="store_true", help="EQ de presença + compressão para voz")
+    s.add_argument("--normalizar", type=float, help="alvo LUFS (ex.: -14 redes, -16 podcast, -23 broadcast)")
+    s.add_argument("--true-peak", type=float, default=-1.0)
+    s.add_argument("--musica", help="trilha (deve ter licença registrada)")
+    s.add_argument("--volume-musica", type=float, default=0.25)
+    s.add_argument("--sem-ducking", dest="ducking", action="store_false")
+    s.set_defaults(fn=cmd_audio)
+
+    s = sp.add_parser("legendar", help="transcreve e gera/queima legendas")
+    s.add_argument("entrada", help="vídeo ou nome do projeto")
+    s.add_argument("--idioma", default="pt")
+    s.add_argument("--srt", help="usar SRT existente (revisado) em vez de transcrever")
+    s.add_argument("--queimar", help="arquivo de saída com legenda queimada")
+    s.add_argument("--estilo", default="auto", choices=["auto", "horizontal", "vertical"])
+    s.set_defaults(fn=cmd_legendar)
+
+    s = sp.add_parser("remotion", help="renderiza composição Remotion")
+    s.add_argument("composicao")
+    s.add_argument("saida")
+    s.add_argument("--props", help="JSON de props")
+    s.add_argument("--largura", type=int, default=3840)
+    s.add_argument("--altura", type=int, default=2160)
+    s.add_argument("--fps", type=int, default=30)
+    s.add_argument("--duracao", type=float, default=4.0)
+    s.add_argument("--alfa", action="store_true", help="ProRes 4444 com transparência")
+    s.set_defaults(fn=cmd_remotion)
+
+    s = sp.add_parser("render", help="exporta master e versões sociais")
+    s.add_argument("entrada", help="projeto ou arquivo master")
+    s.add_argument("--projeto")
+    s.add_argument("--nome")
+    s.add_argument("--perfis", default="master,4k,youtube,reels,tiktok")
+    s.add_argument("--reenquadrar", default="cortar", choices=["cortar", "conter"],
+                   help="16:9→9:16: cortar (centro/foco) ou conter (fundo desfocado)")
+    s.add_argument("--foco", type=float, default=0.5, help="posição horizontal do corte 0..1")
+    s.add_argument("--legenda", help="SRT para queimar nas versões horizontais")
+    s.add_argument("--legenda-vertical", help="SRT para queimar nas versões verticais")
+    s.add_argument("--sem-validar", action="store_true")
+    s.set_defaults(fn=cmd_render)
+
+    s = sp.add_parser("validar", help="controle de qualidade")
+    s.add_argument("arquivos", nargs="+")
+    s.add_argument("--perfil", choices=list(PERFIS))
+    s.add_argument("--projeto")
+    s.set_defaults(fn=cmd_validar)
+
+    s = sp.add_parser("status", help="resumo dos projetos")
+    s.set_defaults(fn=cmd_status)
+
+    s = sp.add_parser("autoteste", help="pipeline completo com mídia sintética")
+    s.add_argument("--dir")
+    s.add_argument("--remotion", action="store_true", help="inclui overlay Remotion")
+    s.set_defaults(fn=cmd_autoteste)
+
+    a = ap.parse_args(argv)
+    if not getattr(a, "fn", None):
+        ap.print_help()
+        return 0
+    try:
+        return a.fn(a) or 0
+    except SAError as e:
+        print("✖ " + str(e), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
