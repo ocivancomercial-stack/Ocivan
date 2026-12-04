@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "remotion": {
+      "type": "http",
+      "url": "https://remotion.dev/mcp"
+    }
+  }
+}

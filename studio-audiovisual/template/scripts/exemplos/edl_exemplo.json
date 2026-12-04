@@ -1,0 +1,23 @@
+{
+  "projeto": "exemplo",
+  "resolucao": [3840, 2160],
+  "fps": 30,
+  "enquadramento": "cobrir",
+  "transicao_padrao": {"tipo": "fade", "duracao": 0.5},
+  "fade_inicio": 0.5,
+  "fade_fim": 1.0,
+  "clipes": [
+    {"fonte": "originais/IMG_0001.MOV", "entrada": 2.0, "saida": 6.5, "nota": "abertura: plano geral"},
+    {"fonte": "originais/IMG_0002.MOV", "entrada": 0.0, "saida": 3.0, "enquadramento": "conter", "transicao": {"tipo": "slideleft", "duracao": 0.4}, "nota": "vertical com fundo desfocado"},
+    {"fonte": "originais/IMG_0103.HEIC", "duracao": 4, "kenburns": "zoom_in", "transicao": "fade"},
+    {"fonte": "originais/IMG_0004.MOV", "entrada": 10.0, "saida": 18.0, "volume": 1.0, "transicao": "corte"},
+    {"fonte": "originais/IMG_0005.MOV", "entrada": 1.0, "saida": 3.0, "velocidade": 0.5, "mudo": true, "nota": "câmera lenta"}
+  ],
+  "titulos": [
+    {"texto": "Nome do Evento", "inicio": 0.8, "fim": 4.0, "estilo": "centro"},
+    {"texto": "São Paulo · 2026", "inicio": 4.5, "fim": 8.0, "estilo": "terco_inferior"},
+    {"remotion": "LowerThird", "inicio": 12.0, "fim": 16.0, "props": {"nome": "Maria Souza", "cargo": "Noiva"}}
+  ],
+  "cor": {"eq": {"contraste": 1.05, "saturacao": 1.08, "brilho": 0.0, "gama": 1.0}, "lut": null, "vinheta": false},
+  "audio": {"musica": "03_ASSETS/musicas/trilha.mp3", "volume_musica": 0.3, "volume_original": 1.0, "ducking": true}
+}

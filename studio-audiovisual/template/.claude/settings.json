@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Bash(sa verificar:*)", "Bash(sa status:*)", "Bash(sa ingerir:*)", "Bash(sa analisar:*)",
+      "Bash(sa proxy:*)", "Bash(sa cenas:*)", "Bash(sa storyboard:*)", "Bash(sa montar:*)",
+      "Bash(sa titulo:*)", "Bash(sa audio:*)", "Bash(sa legendar:*)", "Bash(sa remotion:*)",
+      "Bash(sa render:*)", "Bash(sa validar:*)", "Bash(sa autoteste:*)",
+      "Bash(./scripts/sa verificar:*)", "Bash(./scripts/sa status:*)", "Bash(./scripts/sa analisar:*)",
+      "Bash(./scripts/sa storyboard:*)", "Bash(./scripts/sa validar:*)",
+      "Bash(ffprobe:*)", "Bash(ls:*)", "Bash(du:*)", "Bash(df:*)", "Bash(file:*)", "Bash(mdls:*)",
+      "Bash(mkdir:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)",
+      "Bash(scenedetect:*)", "Bash(magick identify:*)", "Bash(identify:*)",
+      "Read", "Glob", "Grep",
+      "mcp__remotion"
+    ],
+    "ask": [
+      "Bash(sa aprovar:*)", "Bash(./scripts/sa aprovar:*)",
+      "Bash(rm:*)", "Bash(mv:*)", "Bash(git push:*)", "Bash(curl:*)", "Bash(scp:*)", "Bash(rsync:*)",
+      "Bash(yt-dlp:*)", "Bash(brew uninstall:*)", "Bash(sudo:*)"
+    ],
+    "deny": [
+      "Write(./01_ENTRADA/**)", "Edit(./01_ENTRADA/**)",
+      "Write(./02_PROJETOS/*/originais/**)", "Edit(./02_PROJETOS/*/originais/**)",
+      "Write(./02_PROJETOS/*/aprovacao.json)", "Edit(./02_PROJETOS/*/aprovacao.json)",
+      "Bash(rm -rf /:*)", "Bash(rm -rf ~:*)", "Bash(diskutil erase:*)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/inicio_sessao.py\"", "timeout": 90}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__.*",
+       "hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/guarda.py\"", "timeout": 15}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "Bash|Write|Edit|MultiEdit",
+       "hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/registro.py\"", "timeout": 15}]}
+    ]
+  }
+}
