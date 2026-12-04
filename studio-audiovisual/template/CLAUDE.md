@@ -84,6 +84,15 @@ Veja `scripts/exemplos/edl_exemplo.json`. Campos:
 
 Limites de duração usados no QC: Reels/Shorts 180 s, TikTok 600 s. Confirme os limites atuais da plataforma se o vídeo estiver perto deles. Em 9:16, deixe títulos e legendas fora das áreas da interface (topo ~250 px, base ~450 px).
 
+## Modo nuvem (sessão do Claude Code na nuvem, sem o Mac)
+
+Instalado por `studio-audiovisual/install-nuvem.sh` em `<repositório>/StudioAudiovisual` (fora do git).
+- **Receber mídia:** arquivos anexados no chat ou links de download enviados pelo usuário. Copie-os para `01_ENTRADA/` (nunca altere o arquivo recebido) e siga o fluxo normal (`sa ingerir`…).
+- **Entregar:** envie os exports com a ferramenta de envio de arquivos (SendUserFile), começando pelas versões sociais (menores). Masters ProRes 4K podem passar de vários GB: avise e ofereça o HEVC 4K como alternativa leve.
+- **Desempenho:** sem VideoToolbox, a codificação é por software (CPU). Use `sa montar --previa` para aprovar e renderize os perfis finais só depois.
+- **Temporário:** o container é descartado quando fica inativo. Lembre o usuário de baixar os arquivos. Roteiros e EDLs podem ser versionados se ele pedir.
+- O modelo Whisper padrão fica em `config.env` (`SA_WHISPER_MODELO`). `medium` ou `large-v3-turbo` dão legendas melhores, mas são mais lentos na CPU.
+
 ## Remotion
 
 - Projeto em `remotion/` (Remotion 4). Pré-visualização interativa: `cd remotion && npm run studio`.

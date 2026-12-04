@@ -12,6 +12,10 @@ git clone <este repositório> && cd Ocivan/studio-audiovisual
 
 Depois: abra um terminal novo, `cd ~/StudioAudiovisual && claude`, coloque mídia em `01_ENTRADA/` e peça o vídeo.
 
+## Modo nuvem (editar pelo app do Claude, sem o Mac)
+
+`./install-nuvem.sh` instala o estúdio em `<repositório>/StudioAudiovisual` dentro de uma sessão do Claude Code na nuvem (Linux). Envie fotos e vídeos pelo chat e receba os arquivos prontos ali mesmo. O `.claude/settings.json` da raiz do repositório ativa a guarda de segurança quando o estúdio está instalado. Limitações: codificação por CPU (mais lenta), container temporário (baixe os exports) e limite de tamanho dos anexos.
+
 ## O que é instalado
 
 | item | como |

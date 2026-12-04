@@ -53,6 +53,20 @@ def P(*parts):
     return os.path.join(STUDIO, *parts)
 
 
+def _carregar_config():
+    """config.env do estúdio (CHAVE=valor); variáveis já definidas no ambiente têm prioridade."""
+    f = os.path.join(STUDIO, "config.env")
+    if os.path.exists(f):
+        for linha in open(f):
+            linha = linha.strip()
+            if linha and not linha.startswith("#") and "=" in linha:
+                k, v = linha.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"'))
+
+
+_carregar_config()
+
+
 ENTRADA = "01_ENTRADA"
 PROJETOS = "02_PROJETOS"
 ASSETS = "03_ASSETS"
