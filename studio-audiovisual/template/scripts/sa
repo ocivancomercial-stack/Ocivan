@@ -1042,7 +1042,11 @@ def drawtext_titulo(t, W, H, tmpdir, n):
     ini, fim = float(t.get("inicio", 0)), float(t.get("fim", float(t.get("inicio", 0)) + 3))
     fd = float(t.get("fade", 0.4))
     estilo = t.get("estilo", "centro")
-    tam = int(t.get("tamanho", H * (0.075 if estilo == "centro" else 0.045)))
+    base = min(W, H)  # vertical ou horizontal: dimensiona pelo lado menor
+    tam = int(t.get("tamanho", base * (0.075 if estilo == "centro" else 0.045)))
+    maior_linha = max(len(l) for l in t["texto"].splitlines() or [""])
+    if maior_linha:
+        tam = min(tam, int(W * 0.86 / (maior_linha * 0.56)))  # nunca ultrapassa ~86% da largura
     fonte = t.get("fonte")
     if fonte:
         fonte = fonte if os.path.isabs(fonte) else P(fonte)
@@ -1560,7 +1564,9 @@ def cmd_render(a):
     medicoes = {}
     falhas = 0
     for perfil in perfis:
-        p = PERFIS[perfil]
+        p = dict(PERFIS[perfil])
+        if perfil in ("master", "4k") and mi["altura"] > mi["largura"]:
+            p["w"], p["h"] = p["h"], p["w"]  # master/4K seguem a orientação do material (vertical → 2160x3840)
         W, H = p["w"], p["h"]
         dst_dir = P(EXPORTS, p["pasta"])
         os.makedirs(dst_dir, exist_ok=True)
@@ -1666,7 +1672,9 @@ def validar_arquivo(path, perfil=None, qc_dir=None):
         checks.append({"check": nome, "status": status, "detalhe": detalhe})
 
     mi = media_info(path)
-    p = PERFIS.get(perfil) if perfil else None
+    p = dict(PERFIS[perfil]) if perfil in PERFIS else None
+    if p and perfil in ("master", "4k") and mi.get("altura", 0) > mi.get("largura", 0):
+        p["w"], p["h"] = p["h"], p["w"]
     if "erro" in mi:
         add("leitura", "FALHA", mi["erro"])
     else:
